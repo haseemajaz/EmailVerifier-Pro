@@ -1,0 +1,102 @@
+EmailVerifier Pro v1.1.0 — 15 December 2026
+============================================
+
+Verdict correctness, engine honesty and workflow polish, by
+Tetra Technology. Single-file Python 3.9+ Tkinter desktop app,
+standard library only, companion to MailForge Pro. No email is
+ever sent. v1.0.0 data loads unchanged (schema v1).
+
+A — Verdict correctness
+- A bare 3-character SMTP reply ("220" / "250" alone) no longer
+  crashes the probe with an IndexError.
+- SMTP code mapping corrected: 530 (STARTTLS required) is now
+  Unknown, 552 (mailbox full) is now Risky — the mailbox
+  exists — and 554 / 500 / 501 / 503 are inconclusive
+  (Unknown/Risky), never Invalid. Only 550 / 551 / 553 prove
+  the mailbox does not exist.
+- Role / Free flags are preserved in the reason even when the
+  probe rejects the address (a 550 on support@ now says so).
+- Catch-all detection is three-state: 250 means catch-all,
+  5xx means not catch-all, and a greylisted (4xx) catch-all
+  probe is Risky "catch-all uncertain" instead of a false Valid.
+- Null MX (RFC 7505) is honoured: a domain that accepts no mail
+  reports Invalid "no_mx_null" and is never probed at its web IP.
+
+B — Engine honesty and robustness
+- New smtp_port setting (default 25) and an optional STARTTLS
+  upgrade when the server advertises it (off by default; TLS is
+  only reported when actually negotiated, a failed upgrade falls
+  back to plain and is recorded). A failed connect on port 25
+  now says so and suggests trying another port.
+- IPv6-capable probe socket (getaddrinfo) and canonical
+  compressed AAAA formatting (2001:db8::1).
+- DNS: a truncated (TC-bit) UDP reply is retried over TCP
+  instead of being read as a false empty answer.
+- Per-domain pacing now holds across bulk workers (per-domain
+  locks) and the MX / catch-all caches are locked, so the
+  catch-all probe really runs once per domain.
+- Settings are validated at load: wrong-typed values are reset
+  to defaults with a warning, and non-dict results are dropped
+  instead of crashing the Results tab.
+- Restore validates the backup (JSON + data shape) before
+  overwriting anything; a corrupt backup is refused and the
+  current data is kept.
+- CSV formula safety now also covers a formula trigger after a
+  leading newline / vertical tab / form feed / zero-width space.
+
+C — Visual and workflow
+- Single-address verification runs on a worker thread with
+  Cancel, so the window never freezes during a probe; the DNS
+  note now comes from the result's own checks, with no second
+  round of DNS lookups.
+- Bulk results are appended row by row (no full table rebuild),
+  with a progress bar; dashboard refreshes are throttled.
+- Results rows now actually have the status colours the README
+  promised, in light and dark.
+- Theme picker follows Ctrl+T; dialogs, checkbuttons and the
+  theme combobox are themed in Dark.
+- Sorting is reversible (click again to reverse, with an arrow)
+  and survives refreshes.
+- Export exports the filtered view when a filter/search is
+  active; all six columns fit at 980 px.
+- Empty-state labels hide once their tables have rows.
+- Pause / Resume / Stop are disabled while idle and only
+  enabled in the states where they do something.
+- Lists show last-verified time and verdict breakdown; an
+  opt-in "skip already verified" setting skips addresses
+  verified within N days (cached verdicts keep their original
+  checked_at).
+- CSV import recognises , ; and tab delimiters and common
+  header variants ("E-mail Address", "Contact email", ...),
+  and reports an import summary including rows that did not
+  look like addresses.
+
+D — Docs, repo surface and publish readiness
+- .gitignore plus issue and pull-request templates added.
+- README / CHANGELOG now state the CI matrix honestly: 9 legs
+  (Ubuntu 3.9/3.12/3.13/3.14, Windows 3.9/3.12/3.13/3.14,
+  macOS 3.12).
+- Dead v1.0 settings removed: data_file and
+  onboarding.seen_first_run were never read or set.
+- Trailing-dot domains (sara@example.com.) are accepted as
+  valid FQDNs; quoted local parts are rejected with their own
+  reason code saying they are not supported.
+- README, README-FIRST-RUN, SETTINGS, START-HERE and
+  WINDOWS-ACCEPTANCE updated for the new settings and verdicts.
+
+Tests and packaging
+- 154 unit tests (stdlib unittest, no network, DNS/SMTP fakes),
+  up from 109 — every High/Medium finding has a regression
+  test — GUI smoke test, ruff bug-catching subsets, CI on 9 legs
+  (Ubuntu 3.9/3.12/3.13/3.14, Windows 3.9/3.12/3.13/3.14,
+  macOS 3.12), draft release on tag push via one deterministic
+  packaging script.
+
+Honest limits
+- SMTP probes are blocked by many providers, so Unknown is
+  common and normal. A Valid result is acceptance at probe time,
+  not a delivery guarantee.
+- Not yet verified on a real Windows PC: live SMTP verification
+  against a real MX (including STARTTLS in the wild and port
+  587 behaviour), or the GUI on Windows. See
+  WINDOWS-ACCEPTANCE.md. No screenshot is shipped yet.

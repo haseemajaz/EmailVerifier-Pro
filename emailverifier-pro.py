@@ -1,0 +1,2835 @@
+#!/usr/bin/env python3
+"""
+EmailVerifier Pro
+=================
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache
+License, Version 2.0.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+implied. See the License for the specific language governing
+permissions and limitations under the License.
+
+A Windows / macOS / Linux desktop email verifier, companion to
+MailForge Pro. It NEVER sends an email. Verification is syntax
++ DNS + an SMTP handshake probe only (HELO, MAIL FROM with a
+user-configured probe sender, RCPT TO, QUIT). Many providers
+block or greylist probes, so an inconclusive probe is reported
+honestly as Unknown -- never guessed as Valid or Invalid.
+
+Features
+--------
+- Syntax validation (RFC 5322-ish, length limits, no consecutive
+  dots, IDN / punycode via the stdlib idna codec)
+- Minimal DNS client (stdlib socket + struct only): MX lookup
+  with A/AAAA fallback, TXT lookup for SPF/DMARC presence,
+  TCP retry when a UDP reply is truncated (TC bit). Configurable
+  server, timeout and retries. No dnspython. Null MX (RFC 7505)
+  is honoured -- a domain that accepts no mail is never probed
+  at its web IP.
+- SMTP probe: banner, EHLO/HELO, optional STARTTLS when the
+  server advertises it, MAIL FROM, RCPT TO, QUIT; configurable
+  port (default 25), IPv6-capable. Parses 250/550/551/553/
+  450/451/452 and, honestly, 530 (STARTTLS required), 552
+  (mailbox full -- the mailbox exists) and 554/500/501/503
+  (inconclusive, never Invalid). Catch-all detection is
+  three-state (yes / no / unknown): a greylisted catch-all
+  probe is Risky, never a false Valid. Curated
+  disposable-domain, free-provider and role-account lists.
+  Role / Free flags are preserved in the reason even when the
+  probe rejects the address.
+- Verdicts: Valid, Invalid, Risky, Disposable, Unknown, Role,
+  Free. Every result carries a reason code, a human reason, the
+  SMTP code, the MX host used and the check duration.
+- Bulk verification: threaded worker pool (1-10, default 3),
+  pause / resume / stop, progress, per-domain MX cache, courtesy
+  delay between probes to the same domain, dedup on import.
+- Local data in emailverifier_data.json next to the app (schema
+  v1), atomic saves, rotating backups (keep 7).
+- Light and dark themes, sortable tables, formula-safe CSV export.
+
+Requirements: Python 3.9+ only. No pip installs - stdlib only
+(tkinter, socket, struct, smtplib-free raw SMTP, csv, json,
+threading).
+
+Run:  python emailverifier-pro.py
+      (on Windows: double-click RUN.bat, or `py emailverifier-pro.py`)
+
+Responsible use: verify only lists you own or have consent to
+contact, and respect provider terms. Probing an MX is a polite
+handshake that stops before any message is sent, but hammering
+a server is not polite -- keep concurrency low and the courtesy
+delay on.
+"""
+import csv
+import io
+import ipaddress
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import ssl
+import struct
+import string
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from datetime import datetime
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
+except Exception:  # headless test/CI environments without Tk
+    tk = None
+    filedialog = messagebox = simpledialog = ttk = None
+
+APP_NAME = "EmailVerifier Pro"
+APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
+                 "the Apache License, Version 2.0.")
+APP_OWNER = "Tetra Technology"
+APP_VERSION = "1.1.0"
+SCHEMA_VERSION = 1
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_FILE = os.path.join(BASE_DIR, "emailverifier_data.json")
+DATA_FILE_EXAMPLE = os.path.join(BASE_DIR, "emailverifier_data.example.json")
+
+# ------------------------------------------------------------------
+# Curated lists (fictional / well-known public providers only).
+# Disposable list: commonly seen throwaway-mail domains. It is a
+# heuristic, not a blocklist -- a domain can leave the list, and
+# new disposable services appear constantly. The app reports the
+# verdict as Disposable with the domain named, so the user can
+# judge for themselves.
+# ------------------------------------------------------------------
+DISPOSABLE_DOMAINS = frozenset([
+    "10minutemail.com", "10minutemail.net", "20minutemail.com",
+    "33mail.com", "anonbox.net", "burnermail.io", "byom.de",
+    "crazymailing.com", "dispostable.com", "dropmail.me",
+    "emailondeck.com", "fakeinbox.com", "fakemailgenerator.com",
+    "getnada.com", "gishpuppy.com", "gorillaswithfriends.com",
+    "guerrillamail.com", "guerrillamail.net", "guerrillamail.org",
+    "harakirimail.com", "hidemail.us", "incognitomail.com",
+    "inboxkitten.com", "jetable.org", "klzlk.com", "mailcatch.com",
+    "maildrop.cc", "mailinator.com", "mailinator.net",
+    "mailnesia.com", "mailsac.com", "mailtemp.info",
+    "mail-tester.com", "mintemail.com", "moakt.com", "mohmal.com",
+    "mytemp.email", "nada.ltd", "objectmail.com", "opayq.com",
+    "outlookbox.com", "pokemail.net", "protonmailbox.com",
+    "quickinbox.com", "randomail.net", "sharklasers.com",
+    "sibmail.com", "spam4.me", "spamgourmet.com", "spambog.com",
+    "spambox.us", "spamfree24.org", "spamhole.com", "spamify.com",
+    "spaml.de", "spammotel.com", "spamtrail.com", "supermailer.info",
+    "tempail.com", "tempinbox.com", "tempmail.com", "tempmail.net",
+    "tempmailaddress.com", "tempmailo.com", "temp-mail.org",
+    "temp-mail.ru", "tempomail.fr", "throwawaymail.com",
+    "trashmail.com", "trashmail.net", "trashmail.org",
+    "trash-mail.com", "trashmailer.com", "trbvm.com",
+    "wegwerfmail.de", "wegwerfmail.net", "yopmail.com",
+    "yopmail.fr", "yopmail.net", "zippymail.info",
+    "mailmetrash.com", "mytrashmail.com", "tempr.email",
+    "disposablemail.com", "guerrillamail.biz", "guerrillamail.de",
+    "mailforspam.com", "spambox.me", "tempemail.net",
+])
+
+FREE_DOMAINS = frozenset([
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com",
+    "hotmail.co.uk", "live.com", "live.co.uk", "msn.com",
+    "yahoo.com", "yahoo.co.uk", "yahoo.fr", "yahoo.de",
+    "yahoo.ca", "yahoo.com.au", "ymail.com", "rocketmail.com",
+    "aol.com", "aim.com", "icloud.com", "me.com", "mac.com",
+    "proton.me", "protonmail.com", "protonmail.ch",
+    "tutanota.com", "tutanota.de", "tutamail.com",
+    "mail.com", "gmx.com", "gmx.de", "gmx.net", "web.de",
+    "zoho.com", "zohomail.com", "yandex.com", "yandex.ru",
+    "mail.ru", "inbox.ru", "bk.ru", "list.ru",
+])
+
+ROLE_LOCALS = frozenset([
+    "admin", "administrator", "abuse", "billing", "careers",
+    "contact", "customerservice", "customercare", "enquiries",
+    "feedback", "finance", "help", "helpdesk", "hr", "humanresources",
+    "info", "inquiries", "jobs", "legal", "mail", "marketing",
+    "media", "newsletter", "noc", "noreply", "no-reply",
+    "office", "orders", "postmaster", "press", "privacy",
+    "recruitment", "sales", "security", "service", "support",
+    "team", "tech", "webmaster", "welcome",
+])
+
+# Verdicts, in display order.
+VERDICTS = ["Valid", "Invalid", "Risky", "Disposable", "Unknown",
+            "Role", "Free"]
+
+VERDICT_COLOURS = {
+    "Valid": "#1a7f37", "Invalid": "#cf222e", "Risky": "#9a6700",
+    "Disposable": "#8250df", "Unknown": "#59636e", "Role": "#0969da",
+    "Free": "#1a7f37",
+}
+
+# Brighter variants for the Dark theme (the Light colours are
+# too dark to read on a dark row background).
+VERDICT_COLOURS_DARK = {
+    "Valid": "#3fb950", "Invalid": "#f85149", "Risky": "#d29922",
+    "Disposable": "#bc8cff", "Unknown": "#8b949e", "Role": "#58a6ff",
+    "Free": "#3fb950",
+}
+
+# ------------------------------------------------------------------
+# Themes (same visual language as MailForge Pro: full palettes,
+# scrollbars everywhere, empty-state guidance).
+# ------------------------------------------------------------------
+THEMES = {
+    "Light": {
+        "bg": "#f6f8fa", "surface": "#ffffff", "surface_muted": "#eaeef2",
+        "text": "#1f2328", "muted": "#59636e", "border": "#d0d7de",
+        "accent": "#0969da", "on_accent": "#ffffff",
+        "success": "#1a7f37", "danger": "#cf222e", "warning": "#9a6700",
+        "input_bg": "#ffffff", "input_text": "#1f2328",
+        "tree_bg": "#ffffff", "tree_text": "#1f2328",
+        "tree_sel_bg": "#0969da", "tree_sel_text": "#ffffff",
+    },
+    "Dark": {
+        "bg": "#0d1117", "surface": "#161b22", "surface_muted": "#21262d",
+        "text": "#e6edf3", "muted": "#8b949e", "border": "#30363d",
+        "accent": "#2f81f7", "on_accent": "#ffffff",
+        "success": "#3fb950", "danger": "#f85149", "warning": "#d29922",
+        "input_bg": "#0d1117", "input_text": "#e6edf3",
+        "tree_bg": "#161b22", "tree_text": "#e6edf3",
+        "tree_sel_bg": "#1f6feb", "tree_sel_text": "#ffffff",
+    },
+}
+
+DEFAULT_SETTINGS = {
+    "probe_sender": "verify@example.com",
+    "smtp_timeout": 10,
+    "dns_timeout": 5,
+    "dns_retries": 2,
+    "dns_server": "8.8.8.8",
+    "smtp_port": 25,
+    "use_starttls": False,
+    "concurrency": 3,
+    "courtesy_delay": 1.0,
+    "theme": "Light",
+    "catch_all_probe": True,
+    "check_spf_dmarc": True,
+    "skip_verified": False,
+    "skip_verified_days": 30,
+}
+
+# Setting validation (M10): (kind, bounds). Used by Store.load
+# to coerce-or-reject hand-edited settings instead of crashing
+# later at bulk start. "data_file" and "onboarding.seen_first_run"
+# were dead settings in v1.0 and are removed in v1.1, not wired.
+SETTING_SPECS = {
+    "probe_sender": ("str", None),
+    "dns_server": ("str", None),
+    "smtp_timeout": ("int", (1, 120)),
+    "dns_timeout": ("int", (1, 120)),
+    "dns_retries": ("int", (0, 5)),
+    "smtp_port": ("int", (1, 65535)),
+    "concurrency": ("int", (1, 10)),
+    "courtesy_delay": ("float", (0.0, 60.0)),
+    "theme": ("theme", None),
+    "catch_all_probe": ("bool", None),
+    "check_spf_dmarc": ("bool", None),
+    "use_starttls": ("bool", None),
+    "skip_verified": ("bool", None),
+    "skip_verified_days": ("int", (1, 365)),
+}
+
+
+def coerce_setting(key, value):
+    '''Return (coerced_value, is_valid). Invalid values fall back
+    to the default for that key.'''
+    default = DEFAULT_SETTINGS[key]
+    kind, bounds = SETTING_SPECS[key]
+    if kind == "bool":
+        if isinstance(value, bool):
+            return value, True
+        return default, False
+    if kind == "str":
+        if isinstance(value, str):
+            return value, True
+        return default, False
+    if kind == "theme":
+        if isinstance(value, str) and value in THEMES:
+            return value, True
+        return default, False
+    if kind == "int":
+        if isinstance(value, bool):
+            return default, False
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return default, False
+        low, high = bounds
+        return max(low, min(high, number)), True
+    if kind == "float":
+        if isinstance(value, bool):
+            return default, False
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return default, False
+        low, high = bounds
+        return max(low, min(high, number)), True
+    return default, False
+
+
+def validate_data_payload(raw):
+    '''Check a loaded/restored data payload has the right shape.
+    Raises ValueError with a human reason when it does not.'''
+    if not isinstance(raw, dict):
+        raise ValueError("data file is not a JSON object")
+    if "schema_version" in raw and not isinstance(raw["schema_version"], int):
+        raise ValueError("'schema_version' must be a whole number")
+    if "settings" in raw and not isinstance(raw["settings"], dict):
+        raise ValueError("'settings' must be an object")
+    for key in ("lists", "results"):
+        if key in raw and not isinstance(raw[key], list):
+            raise ValueError(f"'{key}' must be a list")
+    return True
+
+
+def default_data():
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "settings": dict(DEFAULT_SETTINGS),
+        "lists": [],
+        "results": [],
+    }
+
+
+# ------------------------------------------------------------------
+# Syntax validation
+# ------------------------------------------------------------------
+LOCAL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+
+
+def split_email(email):
+    """Return (local, domain) or (None, None) if not splittable."""
+    if not isinstance(email, str):
+        return None, None
+    email = email.strip()
+    if email.count("@") != 1:
+        return None, None
+    local, domain = email.rsplit("@", 1)
+    return local, domain
+
+
+def validate_syntax(email):
+    """Validate an address shape. Returns (ok, code, reason).
+
+    Codes: ok, empty, too_long, no_at, multiple_at, local_empty,
+    local_too_long, local_bad_char, local_dot, domain_empty,
+    domain_too_long, domain_dot, domain_label, domain_tld,
+    domain_idn, domain_hyphen.
+    """
+    if not isinstance(email, str) or not email.strip():
+        return False, "empty", "Address is empty."
+    addr = email.strip()
+    if len(addr) > 254:
+        return False, "too_long", "Address is longer than 254 characters."
+    if "@" not in addr:
+        return False, "no_at", "Address has no '@' sign."
+    if addr.count("@") != 1:
+        return False, "multiple_at", "Address has more than one '@' sign."
+    local, domain = addr.rsplit("@", 1)
+    if not local:
+        return False, "local_empty", "Nothing before the '@' sign."
+    if len(local) > 64:
+        return False, "local_too_long", "Local part is longer than 64 characters."
+    if local.startswith('"'):
+        return False, "local_quoted", ("Quoted local parts are not supported "
+                                       "by this verifier -- use an unquoted "
+                                       "address.")
+    if local.startswith(".") or local.endswith(".") or ".." in local:
+        return False, "local_dot", ("Local part must not start or end with a "
+                                    "dot, or contain consecutive dots.")
+    if not LOCAL_RE.match(local):
+        return False, "local_bad_char", "Local part contains an invalid character."
+    if not domain:
+        return False, "domain_empty", "Nothing after the '@' sign."
+    # A trailing dot is a valid fully-qualified domain name
+    # (sara@example.com.) -- strip the one trailing dot and
+    # validate the rest. Two trailing dots stay invalid.
+    if domain.endswith("."):
+        domain = domain[:-1]
+        if not domain:
+            return False, "domain_empty", "Nothing after the '@' sign."
+    if len(domain) > 253:
+        return False, "domain_too_long", "Domain is longer than 253 characters."
+    if domain.startswith(".") or domain.endswith(".") or ".." in domain:
+        return False, "domain_dot", ("Domain must not start or end with a dot, "
+                                     "or contain consecutive dots.")
+    # IDN: encode each label with the stdlib idna codec; a failure
+    # means the domain is not a valid internationalised domain.
+    try:
+        ascii_domain = domain.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        return False, "domain_idn", "Domain is not valid IDN (punycode encoding failed)."
+    labels = ascii_domain.split(".")
+    if len(labels) < 2:
+        return False, "domain_tld", "Domain needs at least a name and a TLD."
+    for label in labels:
+        if not label or len(label) > 63:
+            return False, "domain_label", "A domain label is empty or longer than 63 characters."
+        if not LABEL_RE.match(label):
+            return False, "domain_label", "A domain label has an invalid character or hyphen placement."
+    tld = labels[-1]
+    if len(tld) < 2 or not tld.isalpha():
+        return False, "domain_tld", "Top-level domain must be at least 2 letters."
+    return True, "ok", "Syntax looks valid."
+
+
+def is_disposable(email_or_domain):
+    domain = email_or_domain.strip().lower()
+    if "@" in domain:
+        domain = domain.rsplit("@", 1)[1]
+    return domain in DISPOSABLE_DOMAINS
+
+
+def is_free_provider(email_or_domain):
+    domain = email_or_domain.strip().lower()
+    if "@" in domain:
+        domain = domain.rsplit("@", 1)[1]
+    return domain in FREE_DOMAINS
+
+
+def is_role_account(email):
+    local, _domain = split_email(email)
+    if local is None:
+        return False
+    return local.strip().lower() in ROLE_LOCALS
+
+
+def normalise_email(email):
+    """Lower-case the domain, keep the local part as typed."""
+    local, domain = split_email(email)
+    if local is None:
+        return email.strip() if isinstance(email, str) else email
+    return local + "@" + domain.lower()
+
+
+def dedupe_emails(emails):
+    """Deduplicate case-insensitively, preserving first-seen order.
+
+    Returns (unique_list, duplicate_count).
+    """
+    seen = set()
+    unique = []
+    dupes = 0
+    for item in emails:
+        if not isinstance(item, str):
+            continue
+        addr = item.strip()
+        if not addr:
+            continue
+        key = addr.lower()
+        if key in seen:
+            dupes += 1
+            continue
+        seen.add(key)
+        unique.append(addr)
+    return unique, dupes
+
+
+def csv_safe(value):
+    """Make a value safe for CSV/Excel: neutralise formula injection.
+
+    A cell starting with =, +, -, @, tab or carriage return (after
+    optional leading whitespace) is prefixed with a single quote,
+    and leading whitespace is preserved after the quote so the
+    visible value is unchanged.
+    """
+    text = "" if value is None else str(value)
+    if not text:
+        return text
+    # A leading tab / CR is itself a formula trigger in Excel, so
+    # the raw first character counts, not only the first character
+    # after stripping whitespace. Likewise a formula trigger after
+    # any leading whitespace/control characters (including a
+    # zero-width space) must be quoted -- that is the first
+    # non-space/control character that decides.
+    if text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    stripped = text.lstrip(" \t\r\n\v\f\u200b\ufeff")
+    if stripped and stripped[0] in ("=", "+", "-", "@"):
+        return "'" + text
+    return text
+
+
+EMAIL_HEADER_NAMES = frozenset([
+    "email", "e-mail", "e_mail", "address", "email address", "mail",
+    "e-mail address", "email_address", "contact email", "email addr",
+    "e-mail addr", "mail address", "emailaddress", "e_mail_address",
+    "contact e-mail", "e-mail-address", "email-address",
+])
+
+
+def _detect_delimiter(sample):
+    """Sniff , ; or tab from a sample; fall back to the most
+    frequent of the three in the first lines."""
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+        if dialect.delimiter in (",", ";", "\t"):
+            return dialect.delimiter
+    except csv.Error:
+        pass
+    lines = sample.splitlines()[:5]
+    counts = {d: sum(ln.count(d) for ln in lines) for d in (",", ";", "\t")}
+    best = max(counts, key=counts.get)
+    return best if counts[best] > 0 else ","
+
+
+def parse_import_detailed(text):
+    """Parse TXT/CSV import text.
+
+    Returns (emails, summary) where summary has delimiter,
+    header (recognised email-column name or ""), header_recognised
+    and invalid_rows [(line_number, cell)] -- rows in the email
+    column that do not look like addresses. Invalid rows are
+    still returned in `emails` (they report Invalid syntax when
+    verified, as v1.0 did); they are reported, never silently
+    dropped.
+    """
+    summary = {"imported": 0, "delimiter": ",", "header": "",
+               "header_recognised": False, "invalid_rows": []}
+    if not text:
+        return [], summary
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return [], summary
+    delimiter = _detect_delimiter("\n".join(lines[:5]))
+    summary["delimiter"] = delimiter
+    try:
+        rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
+    except csv.Error:
+        rows = None
+    if not rows:
+        return [], summary
+    header = [c.strip().lower() for c in rows[0]]
+    col = None
+    for i, name in enumerate(header):
+        if name in EMAIL_HEADER_NAMES:
+            col = i
+            summary["header"] = name
+            summary["header_recognised"] = True
+            break
+    if col is None:
+        # A header row with no '@' anywhere, followed by data
+        # rows that do contain '@', is a header even when its
+        # name is not recognised (e.g. "Contact").
+        if len(rows) > 1 and all("@" not in c for c in rows[0]) \
+                and any("@" in c for row in rows[1:] for c in row):
+            col = 0
+            start = 1
+            summary["header"] = header[0] if header else ""
+        else:
+            col = 0
+            start = 0
+    else:
+        start = 1
+    out = []
+    invalid = []
+    for rno, row in enumerate(rows[start:], start=start + 1):
+        if col >= len(row):
+            continue
+        cell = row[col].strip()
+        if not cell:
+            continue
+        out.append(cell)
+        if "@" not in cell:
+            invalid.append((rno, cell))
+    summary["imported"] = len(out)
+    summary["invalid_rows"] = invalid
+    return out, summary
+
+
+def parse_import_text(text):
+    """Parse TXT/CSV import text into a list of raw email strings.
+
+    One address per line for TXT; for CSV, the column whose
+    header looks like an email column is used, falling back to
+    the first column. Delimiters , ; and tab are recognised.
+    See parse_import_detailed() for the import summary.
+    """
+    emails, _summary = parse_import_detailed(text)
+    return emails
+
+
+# ------------------------------------------------------------------
+# Minimal DNS client (UDP, stdlib only)
+# ------------------------------------------------------------------
+DNS_TYPE_MX = 15
+DNS_TYPE_A = 1
+DNS_TYPE_AAAA = 28
+DNS_TYPE_TXT = 16
+DNS_CLASS_IN = 1
+
+
+def build_dns_query(name, qtype, txid=None):
+    """Encode a DNS query packet. Returns (packet_bytes, txid)."""
+    if txid is None:
+        txid = random.randint(0, 65535)
+    flags = 0x0100  # recursion desired
+    header = struct.pack(">HHHHHH", txid, flags, 1, 0, 0, 0)
+    qname = b""
+    for label in name.rstrip(".").split("."):
+        encoded = label.encode("idna")
+        qname += struct.pack("B", len(encoded)) + encoded
+    qname += b"\x00"
+    question = qname + struct.pack(">HH", qtype, DNS_CLASS_IN)
+    return header + question, txid
+
+
+def _read_dns_name(data, offset):
+    """Read a (possibly compressed) DNS name. Returns (name, new_offset)."""
+    labels = []
+    jumped = False
+    next_offset = offset
+    hops = 0
+    while True:
+        if offset >= len(data):
+            raise ValueError("DNS name runs past end of packet")
+        length = data[offset]
+        if length == 0:
+            offset += 1
+            if not jumped:
+                next_offset = offset
+            break
+        if length & 0xC0 == 0xC0:
+            if offset + 1 >= len(data):
+                raise ValueError("truncated DNS compression pointer")
+            pointer = ((length & 0x3F) << 8) | data[offset + 1]
+            if not jumped:
+                next_offset = offset + 2
+            offset = pointer
+            jumped = True
+            hops += 1
+            if hops > 10:
+                raise ValueError("too many DNS compression hops")
+            continue
+        offset += 1
+        if offset + length > len(data):
+            raise ValueError("DNS label runs past end of packet")
+        labels.append(data[offset:offset + length].decode("utf-8", "replace"))
+        offset += length
+    return ".".join(labels), next_offset
+
+
+def parse_dns_response(data, qtype):
+    """Parse a DNS response packet.
+
+    Returns a list of records: for MX, (preference, exchange);
+    for A/AAAA, (address_string,); for TXT, (text,). Raises
+    ValueError on a malformed packet, returns [] on NXDOMAIN /
+    no-answer (the caller decides what that means).
+    """
+    if len(data) < 12:
+        raise ValueError("DNS response too short")
+    _txid, flags, qdcount, ancount, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+    if flags & 0x0200:  # TC (truncated): the answer did not fit in UDP
+        raise ValueError("DNS response truncated (TC bit set)")
+    rcode = flags & 0x000F
+    if rcode == 3:  # NXDOMAIN
+        return []
+    if rcode != 0:
+        raise ValueError(f"DNS error rcode={rcode}")
+    offset = 12
+    for _ in range(qdcount):
+        _name, offset = _read_dns_name(data, offset)
+        offset += 4
+    results = []
+    for _ in range(ancount):
+        _name, offset = _read_dns_name(data, offset)
+        if offset + 10 > len(data):
+            raise ValueError("DNS answer truncated")
+        rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[offset:offset + 10])
+        offset += 10
+        rdata_start = offset
+        rdata_end = offset + rdlen
+        if rdata_end > len(data):
+            raise ValueError("DNS rdata truncated")
+        rdata = data[rdata_start:rdata_end]
+        if rtype == DNS_TYPE_MX and qtype == DNS_TYPE_MX:
+            if len(rdata) < 3:
+                raise ValueError("short MX rdata")
+            pref = struct.unpack(">H", rdata[:2])[0]
+            exchange, _ = _read_dns_name(data, rdata_start + 2)
+            results.append((pref, exchange.rstrip(".")))
+        elif rtype == DNS_TYPE_A and qtype == DNS_TYPE_A:
+            if len(rdata) == 4:
+                results.append((".".join(str(b) for b in rdata),))
+        elif rtype == DNS_TYPE_AAAA and qtype == DNS_TYPE_AAAA:
+            if len(rdata) == 16:
+                # Canonical compressed form (2001:db8::1), not the
+                # uncompressed colon groups v1.0 produced.
+                results.append((ipaddress.IPv6Address(rdata).compressed,))
+        elif rtype == DNS_TYPE_TXT and qtype == DNS_TYPE_TXT:
+            parts = []
+            pos = 0
+            while pos < len(rdata):
+                ln = rdata[pos]
+                pos += 1
+                parts.append(rdata[pos:pos + ln].decode("utf-8", "replace"))
+                pos += ln
+            results.append(("".join(parts),))
+        offset = rdata_end
+    return results
+
+
+class DnsClient:
+    """Minimal UDP DNS client with timeout + retries.
+
+    `socket_factory` is injectable for tests: it must return an
+    object with sendto/recv/settimeout/close like a UDP socket.
+    """
+
+    def __init__(self, server="8.8.8.8", timeout=5, retries=2,
+                 socket_factory=None, port=53, tcp_socket_factory=None):
+        self.server = server
+        self.timeout = timeout
+        self.retries = max(0, retries)
+        self.port = port
+        self.socket_factory = socket_factory or self._default_socket
+        self.tcp_socket_factory = tcp_socket_factory or self._default_tcp_socket
+
+    @staticmethod
+    def _default_socket():
+        return socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    @staticmethod
+    def _default_tcp_socket():
+        return socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+
+    def _recv_exact(self, sock, count):
+        chunks = []
+        remaining = count
+        while remaining > 0:
+            chunk = sock.recv(remaining)
+            if not chunk:
+                raise OSError("DNS TCP connection closed early")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def query_tcp(self, name, qtype):
+        """One DNS query over TCP (2-byte length prefix). Used
+        when a UDP reply arrives with the TC bit set."""
+        packet, _txid = build_dns_query(name, qtype)
+        sock = self.tcp_socket_factory()
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect((self.server, self.port))
+            sock.sendall(struct.pack(">H", len(packet)) + packet)
+            length = struct.unpack(">H", self._recv_exact(sock, 2))[0]
+            data = self._recv_exact(sock, length)
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        return parse_dns_response(data, qtype)
+
+    def query(self, name, qtype):
+        """Return parsed records, or [] on NXDOMAIN / no answer.
+
+        Raises socket.timeout / OSError after retries are exhausted.
+        A truncated (TC) UDP reply is retried over TCP instead of
+        being read as a false empty answer.
+        """
+        packet, txid = build_dns_query(name, qtype)
+        last_error = None
+        for _attempt in range(self.retries + 1):
+            sock = self.socket_factory()
+            try:
+                sock.settimeout(self.timeout)
+                sock.sendto(packet, (self.server, self.port))
+                data, _addr = sock.recvfrom(4096)
+            except (socket.timeout, TimeoutError, OSError) as exc:
+                last_error = exc
+                continue
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            if len(data) < 2 or struct.unpack(">H", data[:2])[0] != txid:
+                last_error = ValueError("DNS transaction id mismatch")
+                continue
+            try:
+                return parse_dns_response(data, qtype)
+            except ValueError as exc:
+                if "truncated" in str(exc):
+                    try:
+                        return self.query_tcp(name, qtype)
+                    except Exception as tcp_exc:
+                        last_error = tcp_exc
+                        continue
+                raise
+        if last_error is not None:
+            raise last_error
+        return []
+
+    def get_mx_info(self, domain):
+        """MX hosts sorted by preference; fallback to A/AAAA.
+
+        Returns (hosts, used_fallback, null_mx) where hosts is a
+        list of hostnames (or IPs for the A/AAAA fallback).
+        null_mx is True when the domain publishes a null MX
+        (RFC 7505, preference 0 / exchange "."): it accepts no
+        mail, so no A/AAAA fallback is attempted.
+        """
+        try:
+            records = self.query(domain, DNS_TYPE_MX)
+        except (socket.timeout, TimeoutError, OSError, ValueError):
+            raise
+        if any(pref == 0 and not host for pref, host in records):
+            return [], False, True
+        hosts = [host for _pref, host in sorted(records) if host]
+        if hosts:
+            return hosts, False, False
+        for qtype in (DNS_TYPE_A, DNS_TYPE_AAAA):
+            try:
+                records = self.query(domain, qtype)
+            except (socket.timeout, TimeoutError, OSError, ValueError):
+                continue
+            addrs = [r[0] for r in records if r]
+            if addrs:
+                return addrs, True, False
+        return [], False, False
+
+    def get_mx(self, domain):
+        """MX hosts sorted by preference; fallback to A/AAAA.
+
+        Returns (hosts, used_fallback). See get_mx_info() for
+        the null-MX flag, which this wrapper drops for callers
+        that only need hosts.
+        """
+        hosts, fallback, _null_mx = self.get_mx_info(domain)
+        return hosts, fallback
+
+    def get_txt(self, domain):
+        try:
+            records = self.query(domain, DNS_TYPE_TXT)
+        except (socket.timeout, TimeoutError, OSError, ValueError):
+            return []
+        return [r[0] for r in records if r]
+
+
+def spf_dmarc_present(txt_records):
+    """Return (spf_present, dmarc_present) from TXT records.
+
+    DMARC is checked by the caller against _dmarc.<domain>; this
+    helper just classifies a record list.
+    """
+    spf = any(r.strip().lower().startswith("v=spf1") for r in txt_records)
+    dmarc = any(r.strip().lower().startswith("v=dmarc1") for r in txt_records)
+    return spf, dmarc
+
+
+# ------------------------------------------------------------------
+# SMTP probe (raw socket, no email is ever sent)
+# ------------------------------------------------------------------
+# SMTP reply classes: 2xx success, 4xx temporary, 5xx permanent.
+SMTP_TEMPORARY = (450, 451, 452)
+# Only these three codes prove the mailbox does not exist.
+SMTP_PERMANENT = (550, 551, 553)
+
+
+def parse_smtp_reply(line):
+    """Parse one SMTP reply line -> (code, message) or (None, line).
+
+    Handles multi-line replies (``250-first`` / ``250 last``) by
+    returning the code from the first line; the caller reads until
+    the line whose separator is a space.
+    """
+    if not isinstance(line, str):
+        line = line.decode("utf-8", "replace") if isinstance(line, bytes) else str(line)
+    line = line.strip()
+    if len(line) >= 3 and line[:3].isdigit():
+        return int(line[:3]), line[4:] if len(line) > 4 else ""
+    return None, line
+
+
+def classify_smtp_code(code):
+    """Map an SMTP reply code to (verdict_hint, reason_code, reason)."""
+    if code is None:
+        return "Unknown", "no_reply", "The mail server gave no usable reply."
+    if code == 250:
+        return "Valid", "smtp_250", "The mail server accepted the address."
+    if code in (450, 451):
+        return "Risky", "smtp_greylist", ("The server temporarily refused the "
+                                          "probe (greylisting / try again later) -- "
+                                          "the address may exist, but this probe "
+                                          "cannot prove it.")
+    if code == 452:
+        return "Risky", "smtp_overloaded", ("The server is temporarily overloaded "
+                                            "(452) -- the probe is inconclusive.")
+    if code == 550:
+        return "Invalid", "smtp_550", "The mail server rejected the address (550)."
+    if code == 551:
+        return "Invalid", "smtp_551", "The mail server says the user is not local (551)."
+    if code == 553:
+        return "Invalid", "smtp_553", "The mail server rejected the mailbox name (553)."
+    if code == 530:
+        return "Unknown", "smtp_starttls_required", (
+            "The server requires STARTTLS or authentication before "
+            "MAIL FROM (530) -- the probe cannot prove the mailbox. "
+            "Enable STARTTLS in Settings or try another SMTP port.")
+    if code == 552:
+        return "Risky", "smtp_mailbox_full", (
+            "The mailbox exists but is full (552) -- the address is "
+            "real, delivery would bounce for now.")
+    if code == 554:
+        return "Risky", "smtp_554", (
+            "The server refused the transaction (554) -- inconclusive; "
+            "the mailbox may exist.")
+    if code == 500:
+        return "Unknown", "smtp_500", (
+            "The server gave a syntax error (500) -- inconclusive.")
+    if code == 501:
+        return "Unknown", "smtp_501", (
+            "The server gave a syntax error in parameters (501) -- "
+            "inconclusive.")
+    if code == 503:
+        return "Unknown", "smtp_503", (
+            "The server gave a bad sequence of commands (503) -- "
+            "inconclusive.")
+    if 400 <= code < 500:
+        return "Unknown", "smtp_4xx", (f"The mail server gave a temporary failure "
+                                       f"({code}) -- inconclusive.")
+    if 500 <= code < 600:
+        return "Unknown", "smtp_5xx", (
+            f"The mail server permanently refused the probe ({code}) "
+            "-- inconclusive; this is not proof the mailbox does "
+            "not exist.")
+    return "Unknown", "smtp_other", f"The mail server gave an unexpected reply ({code})."
+
+
+class SmtpProbe:
+    """One SMTP handshake probe against one MX host.
+
+    `socket_factory` is injectable for tests: it must return an
+    object with connect / sendall / makefile / settimeout / close
+    like a TCP socket. No message data is ever sent -- the probe
+    stops after RCPT TO and sends QUIT.
+    """
+
+    def __init__(self, host, port=25, timeout=10, socket_factory=None,
+                 use_starttls=False, ssl_context=None):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.socket_factory = socket_factory or self._default_socket
+        self.use_starttls = use_starttls
+        self.ssl_context = ssl_context
+
+    def _default_socket(self):
+        # IPv6-capable: resolve the host first and use the address
+        # family the resolver returns (v1.0 always used AF_INET,
+        # so an IPv6-only MX could never be probed).
+        try:
+            infos = socket.getaddrinfo(self.host, self.port,
+                                       socket.AF_UNSPEC, socket.SOCK_STREAM)
+        except (socket.gaierror, OSError):
+            infos = []
+        family = infos[0][0] if infos else socket.AF_INET
+        return socket.socket(family, socket.SOCK_STREAM)
+
+    def _read_reply(self, reader):
+        """Read one (possibly multi-line) SMTP reply -> (code, text)."""
+        lines = []
+        code = None
+        while True:
+            raw = reader.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            lines.append(line)
+            parsed, _msg = parse_smtp_reply(line)
+            if parsed is not None:
+                code = parsed
+            if len(line) >= 4 and line[3] == " ":
+                break
+            # A bare 3-character reply ("220" / "250" alone) is a
+            # complete reply: line[3] does not exist, so a bare
+            # code must break here instead of indexing it (H1).
+            if len(line) < 4 or line[3] != "-":
+                break
+        return code, " ".join(lines)
+
+    def _send(self, sock, command):
+        sock.sendall((command + "\r\n").encode("ascii", "replace"))
+
+    def probe(self, email, probe_sender):
+        """Probe one address. Returns a dict with smtp_code, banner,
+        accepted (bool|None), error and transcript (short)."""
+        result = {"smtp_code": None, "banner": "", "accepted": None,
+                  "error": "", "transcript": [], "tls": False}
+        sock = None
+        try:
+            sock = self.socket_factory()
+            sock.settimeout(self.timeout)
+            sock.connect((self.host, self.port))
+            reader = sock.makefile("rb")
+            code, banner = self._read_reply(reader)
+            result["banner"] = banner
+            result["transcript"].append("S: " + banner)
+            if code is None or code >= 400:
+                result["error"] = "bad_banner"
+                return result
+            host_label = socket.getfqdn() if hasattr(socket, "getfqdn") else "localhost"
+            self._send(sock, "EHLO " + host_label)
+            code, text = self._read_reply(reader)
+            result["transcript"].append("S: " + text)
+            if code is None or code >= 400:
+                self._send(sock, "HELO " + host_label)
+                code, text = self._read_reply(reader)
+                result["transcript"].append("S: " + text)
+                if code is None or code >= 400:
+                    result["error"] = "ehlo_failed"
+                    return result
+            elif self.use_starttls and "starttls" in text.lower():
+                # Optional STARTTLS upgrade, only when the server
+                # advertises it. A failed wrap falls back to plain
+                # and is recorded -- TLS is never claimed unless
+                # it was actually negotiated.
+                self._send(sock, "STARTTLS")
+                tls_code, tls_text = self._read_reply(reader)
+                result["transcript"].append("S: " + tls_text)
+                if tls_code == 220:
+                    try:
+                        context = self.ssl_context or ssl.create_default_context()
+                        sock = context.wrap_socket(sock, server_hostname=self.host)
+                        reader = sock.makefile("rb")
+                        result["tls"] = True
+                    except Exception as exc:
+                        result["tls"] = False
+                        result["transcript"].append(
+                            f"STARTTLS failed ({exc}); continuing plain")
+            self._send(sock, f"MAIL FROM:<{probe_sender}>")
+            code, text = self._read_reply(reader)
+            result["transcript"].append("S: " + text)
+            if code is None or code >= 400:
+                result["error"] = "mail_from_rejected"
+                result["smtp_code"] = code
+                return result
+            self._send(sock, f"RCPT TO:<{email}>")
+            code, text = self._read_reply(reader)
+            result["transcript"].append("S: " + text)
+            result["smtp_code"] = code
+            result["accepted"] = (code == 250)
+            try:
+                self._send(sock, "QUIT")
+                self._read_reply(reader)
+            except Exception:
+                pass
+            return result
+        except (socket.timeout, TimeoutError):
+            result["error"] = "timeout"
+            return result
+        except OSError as exc:
+            result["error"] = f"connect_error: {exc}"
+            return result
+        except Exception as exc:  # never let a probe crash a bulk run
+            result["error"] = f"probe_error: {exc}"
+            return result
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+
+def random_probe_local():
+    """Random local part for catch-all probing (never a real user)."""
+    alphabet = string.ascii_lowercase + string.digits
+    return "evprobe-" + "".join(random.choice(alphabet) for _ in range(16))
+
+
+def _flag_note(checks):
+    """Human note for role / free flags, appended to a reason so
+    the information is not silently lost when the probe does not
+    return exactly 250 (M4)."""
+    notes = []
+    if checks.get("role"):
+        notes.append("role account")
+    if checks.get("free"):
+        notes.append("free-mail provider")
+    if not notes:
+        return ""
+    return " (" + "; ".join(notes) + ")"
+
+
+# ------------------------------------------------------------------
+# Verification engine (pure, unit-testable, no network by default)
+# ------------------------------------------------------------------
+class Verifier:
+    """Verify one address end to end.
+
+    Pass a DnsClient (or a fake with get_mx/get_txt) and a
+    probe_factory(host) -> SmtpProbe (or a fake with probe()).
+    With the defaults, real DNS + real SMTP are used.
+    """
+
+    def __init__(self, settings=None, dns_client=None, probe_factory=None):
+        self.settings = dict(DEFAULT_SETTINGS)
+        if settings:
+            self.settings.update(settings)
+        self.dns = dns_client
+        self.probe_factory = probe_factory
+        self._mx_cache = {}
+        self._catchall_cache = {}
+        # Both caches are shared by bulk workers: guard them (M7).
+        self._cache_lock = threading.Lock()
+
+    def _int_setting(self, key, default):
+        try:
+            return int(self.settings.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    def _dns_client(self):
+        if self.dns is not None:
+            return self.dns
+        return DnsClient(server=self.settings.get("dns_server", "8.8.8.8"),
+                         timeout=self.settings.get("dns_timeout", 5),
+                         retries=self.settings.get("dns_retries", 2))
+
+    def _probe(self, host, email):
+        if self.probe_factory is not None:
+            probe = self.probe_factory(host)
+        else:
+            probe = SmtpProbe(host,
+                              port=self._int_setting("smtp_port", 25),
+                              timeout=self._int_setting("smtp_timeout", 10),
+                              use_starttls=bool(self.settings.get("use_starttls", False)))
+        return probe.probe(email, self.settings.get("probe_sender", "verify@example.com"))
+
+    def _mx_for(self, domain):
+        """Return (hosts, null_mx, used_fallback) for a domain,
+        cached under a lock."""
+        with self._cache_lock:
+            if domain in self._mx_cache:
+                return self._mx_cache[domain]
+        dns = self._dns_client()
+        if hasattr(dns, "get_mx_info"):
+            hosts, fallback, null_mx = dns.get_mx_info(domain)
+        else:
+            hosts, fallback = dns.get_mx(domain)
+            null_mx = False
+        result = (hosts, null_mx, fallback)
+        with self._cache_lock:
+            self._mx_cache[domain] = result
+        return result
+
+    def _catchall_state(self, domain, mx_host):
+        """Three-state catch-all detection: "yes" (random address
+        accepted with 250), "no" (rejected with 5xx) or "unknown"
+        (4xx / error -- a greylisted probe proves nothing, M5).
+        Cached per domain under a lock."""
+        with self._cache_lock:
+            if domain in self._catchall_cache:
+                return self._catchall_cache[domain]
+        if not self.settings.get("catch_all_probe", True):
+            state = "no"
+        else:
+            probe_addr = random_probe_local() + "@" + domain
+            outcome = self._probe(mx_host, probe_addr)
+            code = outcome.get("smtp_code")
+            if outcome.get("accepted") or code == 250:
+                state = "yes"
+            elif code is not None and 500 <= code < 600:
+                state = "no"
+            else:
+                state = "unknown"
+        with self._cache_lock:
+            self._catchall_cache[domain] = state
+        return state
+
+    def _is_catchall(self, domain, mx_host):
+        return self._catchall_state(domain, mx_host) == "yes"
+
+    def verify(self, email):
+        """Verify one address. Returns a result dict (never raises)."""
+        started = time.monotonic()
+        raw = email if isinstance(email, str) else ""
+        addr = raw.strip()
+        # A trailing dot is a valid FQDN; strip the one dot so
+        # DNS / SMTP use the bare domain (L10).
+        if "@" in addr and addr.endswith("."):
+            addr = addr[:-1]
+        base = {
+            "email": addr, "verdict": "Unknown", "reason_code": "unknown",
+            "reason": "Not checked yet.", "smtp_code": None, "mx_host": "",
+            "duration_ms": 0, "checks": {}, "checked_at": "", "tls": False,
+        }
+
+        def finish(verdict, code, reason, **extra):
+            base["verdict"] = verdict
+            base["reason_code"] = code
+            base["reason"] = reason
+            base.update(extra)
+            base["duration_ms"] = int((time.monotonic() - started) * 1000)
+            base["checked_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            return base
+
+        ok, code, reason = validate_syntax(addr)
+        base["checks"]["syntax"] = ok
+        if not ok:
+            return finish("Invalid", "syntax_" + code, reason)
+        local, domain = addr.rsplit("@", 1)
+        domain_l = domain.lower()
+        base["checks"]["disposable"] = is_disposable(domain_l)
+        base["checks"]["free"] = is_free_provider(domain_l)
+        base["checks"]["role"] = is_role_account(addr)
+        if base["checks"]["disposable"]:
+            return finish("Disposable", "disposable_domain",
+                          f"Domain {domain_l} is a known disposable / throwaway-mail domain.")
+        try:
+            mx_hosts, null_mx, mx_fallback = self._mx_for(domain_l)
+        except (socket.timeout, TimeoutError):
+            return finish("Unknown", "dns_timeout",
+                          f"DNS lookup timed out for {domain_l} -- inconclusive.")
+        except (OSError, ValueError) as exc:
+            return finish("Unknown", "dns_error",
+                          f"DNS lookup failed for {domain_l} ({exc}) -- inconclusive.")
+        base["checks"]["mx"] = bool(mx_hosts)
+        base["checks"]["mx_fallback"] = mx_fallback
+        if null_mx:
+            return finish("Invalid", "no_mx_null",
+                          f"Domain {domain_l} publishes a null MX (RFC 7505) -- "
+                          "it accepts no mail.")
+        if not mx_hosts:
+            return finish("Invalid", "no_mx",
+                          f"Domain {domain_l} has no MX record and no A/AAAA fallback -- "
+                          "it cannot receive mail.")
+        mx_host = mx_hosts[0]
+        base["mx_host"] = mx_host
+        if self.settings.get("check_spf_dmarc", True):
+            try:
+                dns = self._dns_client()
+                txt = dns.get_txt(domain_l)
+                spf, _dm = spf_dmarc_present(txt)
+                base["checks"]["spf"] = spf
+                dmarc_txt = dns.get_txt("_dmarc." + domain_l)
+                _spf2, dmarc = spf_dmarc_present(dmarc_txt)
+                base["checks"]["dmarc"] = dmarc
+            except Exception:
+                base["checks"]["spf"] = None
+                base["checks"]["dmarc"] = None
+        outcome = self._probe(mx_host, addr)
+        smtp_code = outcome.get("smtp_code")
+        base["smtp_code"] = smtp_code
+        base["tls"] = bool(outcome.get("tls", False))
+        if outcome.get("error"):
+            err = outcome["error"]
+            if err == "timeout":
+                return finish("Unknown", "smtp_timeout",
+                              f"SMTP probe to {mx_host} timed out -- inconclusive."
+                              + _flag_note(base["checks"]))
+            if err.startswith("connect_error"):
+                port = self._int_setting("smtp_port", 25)
+                detail = err.split(":", 1)[1].strip() if ":" in err else err
+                hint = (" If your network blocks outbound port 25, try "
+                        "another SMTP port in Settings (e.g. 587 with "
+                        "STARTTLS).") if port == 25 else ""
+                return finish("Unknown", "smtp_unreachable",
+                              f"Could not connect to {mx_host} ({detail}) -- "
+                              f"inconclusive.{hint}" + _flag_note(base["checks"]))
+            if err == "mail_from_rejected":
+                return finish("Unknown", "smtp_mail_from_rejected",
+                              f"The server rejected the probe sender (MAIL FROM) "
+                              f"with {smtp_code} -- the probe cannot test the "
+                              "recipient. Use a probe sender on a domain you own."
+                              + _flag_note(base["checks"]))
+            return finish("Unknown", "smtp_error",
+                          f"SMTP probe to {mx_host} failed ({err}) -- inconclusive."
+                          + _flag_note(base["checks"]))
+        hint, rcode, rreason = classify_smtp_code(smtp_code)
+        if hint == "Valid":
+            catchall_state = self._catchall_state(domain_l, mx_host)
+            base["checks"]["catch_all"] = catchall_state
+            if catchall_state == "yes":
+                return finish("Risky", "catch_all",
+                              f"The server accepts any address at {domain_l} (catch-all), "
+                              "so acceptance does not prove this mailbox exists."
+                              + _flag_note(base["checks"]))
+            if catchall_state == "unknown":
+                return finish("Risky", "catch_all_uncertain",
+                              f"The catch-all probe for {domain_l} was inconclusive "
+                              "(greylisted / temporary failure), so acceptance "
+                              "does not prove this mailbox exists."
+                              + _flag_note(base["checks"]))
+            if base["checks"]["role"]:
+                return finish("Role", "role_account",
+                              f"Address accepted, but {local} is a role account "
+                              "(shared inbox, not a person).")
+            if base["checks"]["free"]:
+                return finish("Free", "free_provider",
+                              f"Address accepted. Domain {domain_l} is a free-mail provider.")
+            return finish("Valid", rcode, rreason)
+        if hint == "Invalid":
+            return finish("Invalid", rcode, rreason + _flag_note(base["checks"]))
+        # Temporary / unexpected replies stay honest: Unknown/Risky.
+        return finish(hint, rcode, rreason + _flag_note(base["checks"]))
+
+
+def domain_stats(results):
+    """Return [(domain, count)] sorted by count desc, then domain."""
+    counts = {}
+    for item in results:
+        email = item.get("email", "")
+        _local, domain = split_email(email)
+        if domain:
+            counts[domain.lower()] = counts.get(domain.lower(), 0) + 1
+    return sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+
+
+def tld_of(email_or_domain):
+    """Return the TLD (last label) of an address or domain, or ''."""
+    domain = email_or_domain.strip().lower()
+    if "@" in domain:
+        domain = domain.rsplit("@", 1)[1]
+    if "." not in domain:
+        return ""
+    return domain.rsplit(".", 1)[1]
+
+
+def filter_by_tld(emails, tld):
+    """Return only addresses whose domain ends with the given TLD."""
+    wanted = tld.strip().lower().lstrip(".")
+    if not wanted:
+        return list(emails)
+    return [addr for addr in emails
+            if tld_of(addr) == wanted]
+
+
+def verdict_counts(results):
+    counts = {v: 0 for v in VERDICTS}
+    for item in results:
+        verdict = item.get("verdict", "Unknown")
+        counts[verdict] = counts.get(verdict, 0) + 1
+    return counts
+
+
+def results_to_csv_rows(results):
+    """Return (header, rows) for formula-safe CSV export."""
+    header = ["email", "verdict", "reason_code", "reason", "smtp_code",
+              "tls", "mx_host", "duration_ms", "checked_at"]
+    rows = []
+    for item in results:
+        rows.append([csv_safe(item.get("email", "")),
+                     csv_safe(item.get("verdict", "")),
+                     csv_safe(item.get("reason_code", "")),
+                     csv_safe(item.get("reason", "")),
+                     csv_safe("" if item.get("smtp_code") is None else item.get("smtp_code")),
+                     csv_safe("yes" if item.get("tls") else "no"),
+                     csv_safe(item.get("mx_host", "")),
+                     csv_safe(item.get("duration_ms", "")),
+                     csv_safe(item.get("checked_at", ""))])
+    return header, rows
+
+
+def write_results_csv(results, path):
+    header, rows = results_to_csv_rows(results)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(header)
+        writer.writerows(rows)
+    return len(rows)
+
+
+# ------------------------------------------------------------------
+# Bulk engine: threaded worker pool with pause / resume / stop
+# ------------------------------------------------------------------
+class BulkVerifier:
+    """Verify a list of addresses on worker threads.
+
+    Callbacks (all optional, called from worker threads -- the GUI
+    marshals them back with after()): on_result(result),
+    on_progress(done, total), on_done(summary dict).
+    """
+
+    def __init__(self, verifier, emails, on_result=None, on_progress=None,
+                 on_done=None, concurrency=3, courtesy_delay=1.0):
+        self.verifier = verifier
+        unique, dupes = dedupe_emails(emails)
+        self.emails = unique
+        self.duplicates = dupes
+        self.total = len(unique)
+        self.on_result = on_result
+        self.on_progress = on_progress
+        self.on_done = on_done
+        try:
+            self.concurrency = max(1, min(10, int(concurrency)))
+        except (TypeError, ValueError):
+            self.concurrency = 3
+        try:
+            self.courtesy_delay = max(0.0, float(courtesy_delay))
+        except (TypeError, ValueError):
+            self.courtesy_delay = 1.0
+        self._queue = list(unique)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._pause = threading.Event()
+        self._pause.set()  # set = running; cleared = paused
+        self._done = 0
+        self._results = []
+        self._last_probe_by_domain = {}
+        self._domain_locks = {}
+        self._threads = []
+        self._watcher_thread = None
+        self.running = False
+
+    def _domain_lock(self, domain):
+        """One lock per domain, so probes to the same domain are
+        serialised: the courtesy delay holds across workers and
+        the catch-all probe really runs once per domain (M7)."""
+        with self._lock:
+            lock = self._domain_locks.get(domain)
+            if lock is None:
+                lock = threading.Lock()
+                self._domain_locks[domain] = lock
+            return lock
+
+    def wait(self, timeout=None):
+        """Wait for the watcher thread (used on close so in-flight
+        results are not lost by an immediate save)."""
+        thread = self._watcher_thread
+        if thread is not None:
+            thread.join(timeout=timeout)
+
+    @property
+    def done(self):
+        with self._lock:
+            return self._done
+
+    @property
+    def results(self):
+        with self._lock:
+            return list(self._results)
+
+    def pause(self):
+        self._pause.clear()
+
+    def resume(self):
+        self._pause.set()
+
+    def stop(self):
+        self._stop.set()
+        self._pause.set()
+
+    def start(self):
+        if self.running:
+            return False
+        self.running = True
+        for _ in range(self.concurrency):
+            thread = threading.Thread(target=self._worker, daemon=True)
+            thread.start()
+            self._threads.append(thread)
+        self._watcher_thread = threading.Thread(target=self._watcher, daemon=True)
+        self._watcher_thread.start()
+        return True
+
+    def _next(self):
+        with self._lock:
+            if not self._queue:
+                return None
+            return self._queue.pop(0)
+
+    def _worker(self):
+        while not self._stop.is_set():
+            self._pause.wait()
+            if self._stop.is_set():
+                break
+            email = self._next()
+            if email is None:
+                break
+            _local, domain = split_email(email) or (None, None)
+            domain_key = domain.lower() if domain else ""
+            lock = self._domain_lock(domain_key) if domain_key else None
+            if lock is not None:
+                lock.acquire()
+            try:
+                if domain and self.courtesy_delay:
+                    with self._lock:
+                        last = self._last_probe_by_domain.get(domain_key, 0.0)
+                    wait = self.courtesy_delay - (time.monotonic() - last)
+                    if wait > 0:
+                        time.sleep(wait)
+                try:
+                    result = self.verifier.verify(email)
+                except Exception as exc:  # a verifier bug must not kill the run
+                    result = {"email": email, "verdict": "Unknown",
+                              "reason_code": "verifier_error",
+                              "reason": f"Verifier error: {exc}",
+                              "smtp_code": None, "mx_host": "",
+                              "duration_ms": 0, "checks": {},
+                              "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+                if domain:
+                    with self._lock:
+                        self._last_probe_by_domain[domain_key] = time.monotonic()
+            finally:
+                if lock is not None:
+                    lock.release()
+            with self._lock:
+                self._results.append(result)
+                self._done += 1
+                done = self._done
+            if self.on_result:
+                try:
+                    self.on_result(result)
+                except Exception:
+                    pass
+            if self.on_progress:
+                try:
+                    self.on_progress(done, self.total)
+                except Exception:
+                    pass
+
+    def _watcher(self):
+        for thread in self._threads:
+            thread.join()
+        self.running = False
+        summary = {"total": self.total, "done": self.done,
+                   "duplicates": self.duplicates,
+                   "stopped": self._stop.is_set(),
+                   "counts": verdict_counts(self._results)}
+        if self.on_done:
+            try:
+                self.on_done(summary)
+            except Exception:
+                pass
+
+
+# ------------------------------------------------------------------
+# Data store (schema v1): atomic saves, rotating backups (keep 7)
+# ------------------------------------------------------------------
+class Store:
+    def __init__(self, data_file=None):
+        self.data_file = data_file or DATA_FILE
+        self.load_warning = ""
+        self.data = default_data()
+        self.load()
+
+    def _backup_dir(self):
+        return os.path.join(os.path.dirname(self.data_file), "backups")
+
+    def load(self):
+        path = self.data_file
+        if not os.path.exists(path):
+            self.data = default_data()
+            return
+        try:
+            with open(path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except Exception as exc:
+            bak = path + ".bak"
+            if os.path.exists(bak):
+                try:
+                    with open(bak, encoding="utf-8") as fh:
+                        raw = json.load(fh)
+                    self.load_warning = (f"Data file was corrupt ({exc}); "
+                                         "restored from .bak.")
+                except Exception:
+                    self.data = default_data()
+                    self.load_warning = ("Data file and backup were both "
+                                         "unreadable; started fresh.")
+                    return
+            else:
+                self.data = default_data()
+                self.load_warning = (f"Data file was unreadable ({exc}); "
+                                     "started fresh.")
+                return
+        if not isinstance(raw, dict):
+            self.data = default_data()
+            self.load_warning = "Data file had an unexpected shape; started fresh."
+            return
+        try:
+            validate_data_payload(raw)
+        except ValueError as exc:
+            self.data = default_data()
+            self.load_warning = f"Data file had an unexpected shape ({exc}); started fresh."
+            return
+        data = default_data()
+        data.update({k: v for k, v in raw.items() if k in data})
+        settings = dict(DEFAULT_SETTINGS)
+        warnings = []
+        if isinstance(raw.get("settings"), dict):
+            for key, value in raw["settings"].items():
+                if key not in DEFAULT_SETTINGS:
+                    continue
+                coerced, valid = coerce_setting(key, value)
+                settings[key] = coerced
+                if not valid:
+                    warnings.append(key)
+        data["settings"] = settings
+        if not isinstance(data.get("lists"), list):
+            data["lists"] = []
+        else:
+            kept_lists = []
+            for lst in data["lists"]:
+                if not isinstance(lst, dict):
+                    continue
+                kept_lists.append({
+                    "id": lst.get("id", uuid.uuid4().hex[:12]),
+                    "name": lst.get("name", ""),
+                    "emails": [e for e in lst.get("emails", [])
+                               if isinstance(e, str)],
+                    "created": lst.get("created", ""),
+                    "duplicates_removed": lst.get("duplicates_removed", 0),
+                    "last_verified": lst.get("last_verified", ""),
+                    "last_counts": lst.get("last_counts", {})
+                    if isinstance(lst.get("last_counts"), dict) else {},
+                })
+            data["lists"] = kept_lists
+        if not isinstance(data.get("results"), list):
+            data["results"] = []
+        else:
+            kept = [r for r in data["results"] if isinstance(r, dict)]
+            dropped = len(data["results"]) - len(kept)
+            if dropped:
+                warnings.append(f"{dropped} non-dict result(s) dropped")
+            data["results"] = kept
+        if warnings:
+            note = "Some stored values were invalid and were reset to defaults: " + ", ".join(warnings) + "."
+            self.load_warning = (self.load_warning + " " + note).strip()
+        self.data = data
+
+    def save(self):
+        path = self.data_file
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        if os.path.exists(path):
+            try:
+                shutil.copyfile(path, path + ".bak")
+            except OSError:
+                pass
+        fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".ev-save-",
+                                        suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, indent=2, ensure_ascii=False)
+                fh.write("\n")
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    def backup(self):
+        """Write a timestamped backup into backups/; keep newest 7."""
+        directory = self._backup_dir()
+        os.makedirs(directory, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        name = f"emailverifier-backup-{stamp}.json"
+        dest = os.path.join(directory, name)
+        # Same-second backups would overwrite each other (rapid
+        # successive backups, or a test loop); suffix until unique.
+        counter = 2
+        while os.path.exists(dest):
+            name = f"emailverifier-backup-{stamp}-{counter}.json"
+            dest = os.path.join(directory, name)
+            counter += 1
+        self.save()
+        shutil.copyfile(self.data_file, dest)
+        self._prune_backups()
+        return dest
+
+    def _prune_backups(self):
+        directory = self._backup_dir()
+        try:
+            names = sorted(f for f in os.listdir(directory)
+                           if f.startswith("emailverifier-backup-")
+                           and f.endswith(".json"))
+        except OSError:
+            return
+        for old in names[:-7]:
+            try:
+                os.unlink(os.path.join(directory, old))
+            except OSError:
+                pass
+
+    def restore(self, backup_path):
+        """Restore from a backup file, keeping a safety copy first.
+
+        The backup is validated (JSON + data shape) BEFORE the
+        current data file is overwritten, so a corrupt backup
+        can never wipe good data and report success (M11)."""
+        with open(backup_path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        validate_data_payload(raw)
+        safety = self.data_file + ".safety-{}".format(datetime.now().strftime(
+            "%Y%m%d-%H%M%S"))
+        if os.path.exists(self.data_file):
+            shutil.copyfile(self.data_file, safety)
+        shutil.copyfile(backup_path, self.data_file)
+        self.load()
+        return safety
+
+
+def new_list(name, emails):
+    unique, dupes = dedupe_emails(emails)
+    return {"id": uuid.uuid4().hex[:12], "name": name,
+            "emails": unique, "created": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "duplicates_removed": dupes, "last_verified": "",
+            "last_counts": {}}
+
+
+# ------------------------------------------------------------------
+# GUI (Tkinter). The engine above is fully usable without it.
+# ------------------------------------------------------------------
+if tk is not None:
+    class App(tk.Tk):
+        def __init__(self, store=None):
+            super().__init__()
+            self.store = store or Store()
+            self.settings = self.store.data["settings"]
+            self._theme = self.settings.get("theme", "Light")
+            if self._theme not in THEMES:
+                self._theme = "Light"
+            self.title(f"EmailVerifier Pro v{APP_VERSION} - Tetra Technology")
+            self.geometry("980x640")
+            self.minsize(860, 540)
+            self.bulk = None
+            self._bulk_running = False
+            self._bulk_list_id = None
+            self._bulk_skipped = 0
+            self._single_thread = None
+            self._single_cancelled = False
+            self._tree_sort = {}
+            self._tree_headings = {}
+            self._lists_empty_label = None
+            self._results_empty_label = None
+            self._search_var = None
+            self._result_filter = None
+            self._build_menu()
+            self.nb = ttk.Notebook(self)
+            self.nb.pack(fill="both", expand=True, padx=6, pady=6)
+            self.tab_dash = ttk.Frame(self.nb)
+            self.tab_verify = ttk.Frame(self.nb)
+            self.tab_lists = ttk.Frame(self.nb)
+            self.tab_results = ttk.Frame(self.nb)
+            self.tab_settings = ttk.Frame(self.nb)
+            for frame, label in ((self.tab_dash, "Dashboard"),
+                                 (self.tab_verify, "Verify"),
+                                 (self.tab_lists, "Lists"),
+                                 (self.tab_results, "Results"),
+                                 (self.tab_settings, "Settings")):
+                self.nb.add(frame, text=label)
+            self._build_dashboard()
+            self._build_verify()
+            self._build_lists()
+            self._build_results()
+            self._build_settings()
+            self._apply_theme()
+            self.bind("<Control-Key-1>", lambda e: self.nb.select(0))
+            self.bind("<Control-Key-2>", lambda e: self.nb.select(1))
+            self.bind("<Control-Key-3>", lambda e: self.nb.select(2))
+            self.bind("<Control-Key-4>", lambda e: self.nb.select(3))
+            self.bind("<Control-Key-5>", lambda e: self.nb.select(4))
+            self.bind("<F5>", lambda e: self.refresh_all())
+            self.bind("<Control-t>", lambda e: self._toggle_theme())
+            self.bind("<Control-T>", lambda e: self._toggle_theme())
+            self.protocol("WM_DELETE_WINDOW", self._on_close)
+            self.refresh_all()
+            if self.store.load_warning:
+                messagebox.showwarning("Data file", self.store.load_warning)
+
+        # -- generic helpers -------------------------------------------------
+        def _theme_colours(self):
+            return THEMES[self._theme]
+
+        def _apply_theme(self):
+            pal = THEMES[self._theme]
+            self.configure(bg=pal["bg"])
+            style = ttk.Style(self)
+            try:
+                style.theme_use("clam")
+            except Exception:
+                pass
+            style.configure("TNotebook", background=pal["bg"], borderwidth=0)
+            style.configure("TNotebook.Tab", background=pal["surface_muted"],
+                            foreground=pal["text"], padding=(10, 6))
+            style.map("TNotebook.Tab",
+                      background=[("selected", pal["surface"])])
+            style.configure("TFrame", background=pal["bg"])
+            style.configure("TLabelframe", background=pal["bg"],
+                            foreground=pal["text"])
+            style.configure("TLabelframe.Label", background=pal["bg"],
+                            foreground=pal["text"])
+            style.configure("TLabel", background=pal["bg"],
+                            foreground=pal["text"])
+            style.configure("TButton", background=pal["surface_muted"],
+                            foreground=pal["text"])
+            style.configure("TCheckbutton", background=pal["bg"],
+                            foreground=pal["text"])
+            style.configure("TCombobox", fieldbackground=pal["input_bg"],
+                            foreground=pal["input_text"],
+                            background=pal["surface_muted"],
+                            arrowcolor=pal["text"])
+            style.map("TCombobox",
+                      fieldbackground=[("readonly", pal["input_bg"])],
+                      foreground=[("readonly", pal["input_text"])],
+                      background=[("readonly", pal["surface_muted"])])
+            style.configure("TEntry", fieldbackground=pal["input_bg"],
+                            foreground=pal["input_text"])
+            style.configure("Treeview", background=pal["tree_bg"],
+                            foreground=pal["tree_text"],
+                            fieldbackground=pal["tree_bg"],
+                            rowheight=22)
+            style.configure("Treeview.Heading", background=pal["surface_muted"],
+                            foreground=pal["text"])
+            style.map("Treeview",
+                      background=[("selected", pal["tree_sel_bg"])],
+                      foreground=[("selected", pal["tree_sel_text"])])
+            # Per-verdict row colours, dark-safe (M12).
+            colours = VERDICT_COLOURS if self._theme == "Light" else VERDICT_COLOURS_DARK
+            if hasattr(self, "result_tree"):
+                for verdict, colour in colours.items():
+                    self.result_tree.tag_configure(verdict, foreground=colour)
+            # Keep the Settings theme picker in sync (L2).
+            if hasattr(self, "_theme_var"):
+                try:
+                    self._theme_var.set(self._theme)
+                except Exception:
+                    pass
+            if hasattr(self, "_settings_canvas"):
+                self._settings_canvas.configure(bg=pal["bg"])
+            for widget in (getattr(self, "dash_stats_text", None),
+                           getattr(self, "verify_detail", None)):
+                if widget is not None:
+                    widget.configure(bg=pal["surface"], fg=pal["text"],
+                                     insertbackground=pal["text"])
+            self._refresh_dashboard_text()
+
+        def _themed_text(self, parent, **kwargs):
+            """A tk.Text in the current theme (dialogs, L3)."""
+            pal = THEMES[self._theme]
+            return tk.Text(parent, bg=pal["surface"], fg=pal["text"],
+                           insertbackground=pal["text"], **kwargs)
+
+        def _toggle_theme(self):
+            self._theme = "Dark" if self._theme == "Light" else "Light"
+            self.settings["theme"] = self._theme
+            self.store.save()
+            self._apply_theme()
+
+        def _build_menu(self):
+            menubar = tk.Menu(self)
+            file_menu = tk.Menu(menubar, tearoff=0)
+            file_menu.add_command(label="Export results CSV...",
+                                  command=self._export_results)
+            file_menu.add_command(label="Backup data...",
+                                  command=self._backup_data)
+            file_menu.add_command(label="Restore data...",
+                                  command=self._restore_data)
+            file_menu.add_separator()
+            file_menu.add_command(label="Exit", command=self._on_close)
+            menubar.add_cascade(label="File", menu=file_menu)
+            view_menu = tk.Menu(menubar, tearoff=0)
+            view_menu.add_command(label="Toggle theme (Ctrl+T)",
+                                  command=self._toggle_theme)
+            view_menu.add_command(label="Refresh (F5)",
+                                  command=self.refresh_all)
+            menubar.add_cascade(label="View", menu=view_menu)
+            help_menu = tk.Menu(menubar, tearoff=0)
+            help_menu.add_command(label="About EmailVerifier Pro",
+                                  command=self._show_about)
+            help_menu.add_command(label="Responsible use",
+                                  command=self._show_responsible_use)
+            menubar.add_cascade(label="Help", menu=help_menu)
+            self.config(menu=menubar)
+
+        def _make_tree(self, parent, columns):
+            """columns: (key, heading, width, anchor, sortable)."""
+            frame = ttk.Frame(parent)
+            tree = ttk.Treeview(frame, columns=[c[0] for c in columns],
+                                show="headings", selectmode="extended")
+            vsb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+            hsb = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+            tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+            headings = self._tree_headings.setdefault(id(tree), {})
+            for key, heading, width, anchor, sortable in columns:
+                headings[key] = heading
+                # Passing command=None to heading() raises TclError;
+                # only pass a command for sortable columns.
+                if sortable:
+                    tree.heading(key, text=heading, anchor=anchor,
+                                 command=lambda k=key: self._sort_tree(tree, k))
+                else:
+                    tree.heading(key, text=heading, anchor=anchor)
+                tree.column(key, width=width, anchor=anchor, stretch=True)
+            tree.grid(row=0, column=0, sticky="nsew")
+            vsb.grid(row=0, column=1, sticky="ns")
+            hsb.grid(row=1, column=0, sticky="ew")
+            frame.rowconfigure(0, weight=1)
+            frame.columnconfigure(0, weight=1)
+            return frame, tree
+
+        def _sort_tree(self, tree, key):
+            """Sort by a column; clicking the same heading again
+            reverses. The sort survives refreshes (L4)."""
+            prev_key, prev_rev = self._tree_sort.get(id(tree), (None, False))
+            reverse = (not prev_rev) if prev_key == key else False
+            self._tree_sort[id(tree)] = (key, reverse)
+            self._apply_tree_sort(tree, key, reverse)
+
+        def _apply_tree_sort(self, tree, key, reverse):
+            """Stable sort by a column; equal keys keep row order
+            (ascending) and update the heading arrow."""
+            rows = [(tree.set(item, key), item) for item in tree.get_children("")]
+            try:
+                rows.sort(key=lambda pair: float(pair[0]), reverse=reverse)
+            except (ValueError, TypeError):
+                rows.sort(key=lambda pair: pair[0].lower(), reverse=reverse)
+            for index, (_value, item) in enumerate(rows):
+                tree.move(item, "", index)
+            headings = self._tree_headings.get(id(tree), {})
+            for col_key, label in headings.items():
+                arrow = ""
+                if col_key == key:
+                    arrow = " \u25bc" if reverse else " \u25b2"
+                tree.heading(col_key, text=label + arrow)
+
+        def _reapply_tree_sort(self, tree):
+            state = self._tree_sort.get(id(tree))
+            if state is not None:
+                self._apply_tree_sort(tree, state[0], state[1])
+
+        def _empty_label(self, parent, text):
+            label = ttk.Label(parent, text=text, wraplength=700,
+                              justify="left")
+            label.pack(fill="x", padx=8, pady=4)
+            return label
+
+        def _set_empty_visible(self, label, visible):
+            """Hide an empty-state label once its table has rows (L6)."""
+            if label is None:
+                return
+            if visible:
+                if not label.winfo_ismapped():
+                    label.pack(fill="x", padx=8, pady=4)
+            else:
+                label.pack_forget()
+
+        # -- Dashboard -------------------------------------------------------
+        def _build_dashboard(self):
+            frame = self.tab_dash
+            ttk.Label(frame, text="EmailVerifier Pro",
+                      font=("", 16, "bold")).pack(anchor="w", padx=8, pady=(8, 0))
+            ttk.Label(frame, text="Verify lists before you mail them. "
+                      "No email is ever sent by this app.",
+                      wraplength=700).pack(anchor="w", padx=8)
+            self.dash_total_label = ttk.Label(frame, text="")
+            self.dash_total_label.pack(anchor="w", padx=8, pady=(6, 0))
+            self.dash_stats_text = tk.Text(frame, height=12, wrap="word",
+                                           state="disabled")
+            self.dash_stats_text.pack(fill="both", expand=True, padx=8, pady=6)
+            btns = ttk.Frame(frame)
+            btns.pack(fill="x", padx=8, pady=4)
+            ttk.Button(btns, text="Verify a single address",
+                      command=lambda: self.nb.select(1)).pack(side="left", padx=2)
+            ttk.Button(btns, text="Import a list",
+                      command=lambda: self.nb.select(2)).pack(side="left", padx=2)
+            ttk.Button(btns, text="Backup data",
+                      command=self._backup_data).pack(side="left", padx=2)
+            ttk.Button(btns, text="Refresh (F5)",
+                      command=self.refresh_all).pack(side="left", padx=2)
+            self.dash_checklist = ttk.Label(frame, text="", wraplength=800,
+                                            justify="left")
+            self.dash_checklist.pack(anchor="w", padx=8, pady=4)
+
+        def _refresh_dashboard_text(self):
+            if not hasattr(self, "dash_stats_text"):
+                return
+            results = self.store.data.get("results", [])
+            counts = verdict_counts(results)
+            lists = self.store.data.get("lists", [])
+            total_lists = sum(len(lst.get("emails", [])) for lst in lists)
+            self.dash_total_label.config(
+                text=(f"Results stored: {len(results)}   |   Addresses in lists: "
+                      f"{total_lists}   |   Lists: {len(lists)}"))
+            lines = []
+            if not results:
+                lines.append("No verifications yet. Import a list on the "
+                             "Lists tab, or verify one address on the Verify tab.")
+            else:
+                for verdict in VERDICTS:
+                    lines.append(f"{verdict + ':':<11} {counts.get(verdict, 0)}")
+                top = domain_stats(results)[:5]
+                if top:
+                    lines.append("")
+                    lines.append("Top domains: " + ", ".join(
+                        f"{pair[0]} ({pair[1]})" for pair in top))
+                unknown = counts.get("Unknown", 0)
+                if unknown:
+                    lines.append("")
+                    lines.append(f"{unknown} Unknown: the probe was inconclusive "
+                                 "(server unreachable, greylisted or blocking "
+                                 "probes). Unknown is not a guess -- re-check "
+                                 "later or treat the address as unproven.")
+            text = "\n".join(lines)
+            widget = self.dash_stats_text
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            widget.insert("1.0", text)
+            widget.configure(state="disabled")
+            checklist = []
+            checklist.append("First-run checklist:")
+            checklist.append("  [x] App started" if results or lists
+                              else "  [ ] Verify your first address (Verify tab)")
+            checklist.append("  [x] Probe sender set: {}".format(self.settings.get("probe_sender", ""))
+                              if self.settings.get("probe_sender")
+                              and self.settings["probe_sender"] != "verify@example.com"
+                              else "  [ ] Set your probe sender in Settings "
+                                    "(use an address on a domain you own)")
+            checklist.append("  [x] A list imported" if lists
+                              else "  [ ] Import a list (Lists tab) -- "
+                                    "sample-emails.csv is included to try")
+            self.dash_checklist.config(text="\n".join(checklist))
+
+        # -- Verify tab ------------------------------------------------------
+        def _build_verify(self):
+            frame = self.tab_verify
+            top = ttk.Frame(frame)
+            top.pack(fill="x", padx=8, pady=8)
+            ttk.Label(top, text="Email address:").pack(side="left")
+            self.verify_entry = ttk.Entry(top, width=46)
+            self.verify_entry.pack(side="left", padx=6, fill="x", expand=True)
+            self.verify_entry.bind("<Return>", lambda e: self._verify_single())
+            self.verify_btn = ttk.Button(top, text="Verify", command=self._verify_single)
+            self.verify_btn.pack(side="left")
+            self.verify_cancel_btn = ttk.Button(top, text="Cancel",
+                                                command=self._cancel_single_verify,
+                                                state="disabled")
+            self.verify_cancel_btn.pack(side="left", padx=4)
+            ttk.Button(top, text="Clear", command=self._clear_verify).pack(side="left", padx=4)
+            hint = ttk.Label(frame, text="One probe: syntax, MX/DNS, then a "
+                             "polite SMTP handshake (HELO, MAIL FROM, RCPT TO, "
+                             "QUIT). Nothing is sent.",
+                             wraplength=800, justify="left")
+            hint.pack(anchor="w", padx=8)
+            self.verify_result_label = ttk.Label(frame, text="No verification yet.",
+                                                 font=("", 12, "bold"))
+            self.verify_result_label.pack(anchor="w", padx=8, pady=6)
+            self.verify_detail = tk.Text(frame, height=18, wrap="word",
+                                         state="disabled")
+            self.verify_detail.pack(fill="both", expand=True, padx=8, pady=4)
+
+        def _verify_single(self):
+            addr = self.verify_entry.get().strip()
+            if not addr:
+                messagebox.showinfo("Verify", "Type an email address first.")
+                return
+            if self._single_thread is not None and self._single_thread.is_alive():
+                return
+            # Threaded: the window no longer freezes for the whole
+            # probe (M3). Cancel abandons the result, it does not
+            # kill the socket -- the probe finishes in the
+            # background and its result is discarded.
+            self._single_cancelled = False
+            self.verify_btn.config(state="disabled")
+            self.verify_cancel_btn.config(state="normal")
+            self.verify_result_label.config(text=f"Checking {addr} ...")
+            self.update_idletasks()
+            thread = threading.Thread(target=self._verify_single_worker,
+                                      args=(addr,), daemon=True)
+            self._single_thread = thread
+            thread.start()
+
+        def _verify_single_worker(self, addr):
+            verifier = Verifier(settings=self.settings)
+            result = verifier.verify(addr)
+            # DNS note from the result's own checks -- no second
+            # round of DNS lookups just for display (M3). SPF/DMARC
+            # are shown in the detail dialog too (I4).
+            checks = result.get("checks", {})
+
+            def _yn(value):
+                if value is True:
+                    return "present"
+                if value is False:
+                    return "not found"
+                return "not checked"
+
+            result["dns_note"] = (
+                "\nDNS: MX {} ({}); SPF {}; DMARC {}; TLS {}".format(
+                    result.get("mx_host") or "(none)",
+                    "A/AAAA fallback" if checks.get("mx_fallback") else "MX",
+                    _yn(checks.get("spf")), _yn(checks.get("dmarc")),
+                    "yes" if result.get("tls") else "no"))
+            self.after(0, self._on_single_done, result)
+
+        def _on_single_done(self, result):
+            self.verify_btn.config(state="normal")
+            self.verify_cancel_btn.config(state="disabled")
+            if self._single_cancelled:
+                return
+            self.store.data["results"].append(result)
+            try:
+                self.store.save()
+            except OSError as exc:
+                messagebox.showwarning("Save", f"Could not save results: {exc}")
+            self._show_verify_result(result)
+            self.refresh_all()
+
+        def _cancel_single_verify(self):
+            self._single_cancelled = True
+            self.verify_btn.config(state="normal")
+            self.verify_cancel_btn.config(state="disabled")
+            self.verify_result_label.config(
+                text="Verification cancelled -- the background probe may "
+                     "still finish; its result is discarded.")
+
+        def _show_verify_result(self, result):
+            pal = THEMES[self._theme]
+            colours = VERDICT_COLOURS if self._theme == "Light" else VERDICT_COLOURS_DARK
+            colour = colours.get(result["verdict"], pal["text"])
+            self.verify_result_label.config(
+                text="{}  --  {}".format(result["email"], result["verdict"]),
+                foreground=colour)
+            lines = [
+                "Verdict: {}".format(result["verdict"]),
+                "Reason: {}".format(result["reason"]),
+                "Reason code: {}".format(result["reason_code"]),
+                "SMTP code: %s" % (result["smtp_code"] if result["smtp_code"] is not None else "-"),
+                "TLS: {}".format("yes (STARTTLS negotiated)" if result.get("tls") else "no"),
+                "MX host: %s" % (result["mx_host"] or "-"),
+                "Duration: {} ms".format(result["duration_ms"]),
+                "Checked at: {}".format(result["checked_at"]),
+                "",
+                "Checks: " + ", ".join(f"{k}={v}"
+                                       for k, v in result.get("checks", {}).items()),
+            ]
+            if result.get("dns_note"):
+                lines.append(result["dns_note"])
+            widget = self.verify_detail
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            widget.insert("1.0", "\n".join(lines))
+            widget.configure(state="disabled")
+
+        def _clear_verify(self):
+            self.verify_entry.delete(0, "end")
+            self.verify_result_label.config(text="No verification yet.")
+            widget = self.verify_detail
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            widget.configure(state="disabled")
+
+        # -- Lists tab -------------------------------------------------------
+        def _build_lists(self):
+            frame = self.tab_lists
+            toolbar = ttk.Frame(frame)
+            toolbar.pack(fill="x", padx=8, pady=6)
+            ttk.Button(toolbar, text="Import TXT/CSV...",
+                       command=self._import_list).pack(side="left", padx=2)
+            ttk.Button(toolbar, text="Verify this list",
+                       command=self._verify_selected_list).pack(side="left", padx=2)
+            ttk.Button(toolbar, text="Delete list",
+                       command=self._delete_list).pack(side="left", padx=2)
+            self.list_search_var = tk.StringVar()
+            self.list_search_var.trace_add("write", lambda *a: self._refresh_lists())
+            ttk.Label(toolbar, text="Search:").pack(side="left", padx=(12, 2))
+            search = ttk.Entry(toolbar, textvariable=self.list_search_var, width=24)
+            search.pack(side="left")
+            ttk.Label(toolbar, text="TLD:").pack(side="left", padx=(12, 2))
+            self.list_tld_var = tk.StringVar()
+            self.list_tld_var.trace_add("write", lambda *a: self._refresh_lists())
+            ttk.Entry(toolbar, textvariable=self.list_tld_var, width=8).pack(side="left")
+            ttk.Button(toolbar, text="View addresses",
+                       command=self._view_list_addresses).pack(side="left", padx=8)
+            self.list_frame, self.list_tree = self._make_tree(frame, [
+                ("name", "List", 180, "w", True),
+                ("count", "Addresses", 80, "e", True),
+                ("created", "Created", 110, "w", True),
+                ("dupes", "Dupes", 70, "e", True),
+                ("last_verified", "Last verified", 130, "w", True),
+                ("last_result", "Last result", 150, "w", True),
+            ])
+            self.list_frame.pack(fill="both", expand=True, padx=8, pady=4)
+            self._lists_empty_label = self._empty_label(frame, "No lists yet. Import a TXT file (one "
+                              "address per line) or a CSV file with an email "
+                              "column. Duplicates are removed on import; "
+                              "sample-emails.csv is included to try.")
+
+        def _refresh_lists(self):
+            tree = self.list_tree
+            for item in tree.get_children(""):
+                tree.delete(item)
+            needle = self.list_search_var.get().strip().lower()
+            tld = self.list_tld_var.get().strip().lower().lstrip(".") \
+                if hasattr(self, "list_tld_var") else ""
+            for lst in self.store.data.get("lists", []):
+                if needle and needle not in lst.get("name", "").lower():
+                    continue
+                emails = lst.get("emails", [])
+                if tld:
+                    emails = filter_by_tld(emails, tld)
+                    if not emails and lst.get("emails"):
+                        continue
+                last_counts = lst.get("last_counts", {}) or {}
+                last_result = ", ".join(
+                    f"{v} {n}" for v, n in
+                    ((verdict, last_counts.get(verdict, 0)) for verdict in VERDICTS)
+                    if n) or "-"
+                tree.insert("", "end", iid=lst["id"], values=(
+                    lst.get("name", ""), len(emails),
+                    lst.get("created", ""), lst.get("duplicates_removed", 0),
+                    lst.get("last_verified", "") or "-",
+                    last_result))
+            self._set_empty_visible(self._lists_empty_label,
+                                    not tree.get_children(""))
+            self._reapply_tree_sort(tree)
+
+        def _view_list_addresses(self):
+            lst = self._selected_list()
+            if lst is None:
+                messagebox.showinfo("View addresses", "Select a list first.")
+                return
+            tld = self.list_tld_var.get().strip() if hasattr(self, "list_tld_var") else ""
+            emails = filter_by_tld(lst.get("emails", []), tld) if tld else list(lst.get("emails", []))
+            dlg = tk.Toplevel(self)
+            dlg.title("List: {}".format(lst.get("name", "")))
+            dlg.geometry("560x420")
+            stats = domain_stats([{"email": addr} for addr in emails])
+            header = (f"{len(emails)} addresses"
+                      f"{(' (TLD .' + tld.lstrip('.') + ')') if tld else ''}. "
+                      f"Top domains: {', '.join(f'{pair[0]} ({pair[1]})' for pair in stats[:5]) or 'none'}")
+            ttk.Label(dlg, text=header, wraplength=520, justify="left").pack(
+                anchor="w", padx=8, pady=6)
+            text = self._themed_text(dlg, wrap="none")
+            text.pack(fill="both", expand=True, padx=8, pady=4)
+            text.insert("1.0", "\n".join(emails) if emails else "(no addresses match)")
+            text.configure(state="disabled")
+            ttk.Button(dlg, text="Close", command=dlg.destroy).pack(pady=6)
+
+        def _import_list(self):
+            path = filedialog.askopenfilename(
+                title="Import list",
+                filetypes=[("Text/CSV", "*.txt *.csv"), ("All files", "*.*")])
+            if not path:
+                return
+            try:
+                with open(path, encoding="utf-8-sig", errors="replace") as fh:
+                    text = fh.read()
+            except OSError as exc:
+                messagebox.showerror("Import", f"Could not read file: {exc}")
+                return
+            emails, summary = parse_import_detailed(text)
+            if not emails:
+                messagebox.showinfo("Import", "No email addresses found in that file.")
+                return
+            name = os.path.splitext(os.path.basename(path))[0]
+            lst = new_list(name, emails)
+            self.store.data["lists"].append(lst)
+            self.store.save()
+            self.refresh_all()
+            message = (f"{len(lst['emails'])} addresses imported "
+                       f"into '{name}' ({lst['duplicates_removed']} "
+                       "duplicates removed).")
+            if summary["header_recognised"]:
+                message += (f"\nEmail column recognised: '{summary['header']}' "
+                            f"(delimiter '{summary['delimiter']}').")
+            elif summary["delimiter"] != ",":
+                message += f"\nDelimiter detected: '{summary['delimiter']}'."
+            if summary["invalid_rows"]:
+                shown = ", ".join(cell for _rno, cell in summary["invalid_rows"][:5])
+                message += (f"\n{len(summary['invalid_rows'])} row(s) did not "
+                            "look like addresses (still imported; they will "
+                            f"report Invalid when verified): {shown}")
+            messagebox.showinfo("Import", message)
+
+        def _selected_list(self):
+            selection = self.list_tree.selection()
+            if not selection:
+                return None
+            for lst in self.store.data.get("lists", []):
+                if lst["id"] == selection[0]:
+                    return lst
+            return None
+
+        def _verify_selected_list(self):
+            lst = self._selected_list()
+            if lst is None:
+                messagebox.showinfo("Verify list", "Select a list first.")
+                return
+            if self._bulk_running:
+                messagebox.showinfo("Verify list", "A bulk verification is already running.")
+                return
+            emails = list(lst.get("emails", []))
+            skipped = 0
+            if self.settings.get("skip_verified"):
+                # Opt-in: skip addresses verified within the last
+                # N days (a cached verdict is labelled with its
+                # original checked_at in the Results table, L9).
+                try:
+                    days = max(1, min(365, int(self.settings.get("skip_verified_days", 30))))
+                except (TypeError, ValueError):
+                    days = 30
+                now = datetime.now()
+                recent = set()
+                for item in self.store.data.get("results", []):
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        when = datetime.strptime(item.get("checked_at", ""),
+                                                 "%Y-%m-%d %H:%M:%S")
+                    except (TypeError, ValueError):
+                        continue
+                    if (now - when).days < days:
+                        recent.add(item.get("email", "").lower())
+                kept = [e for e in emails if e.lower() not in recent]
+                skipped = len(emails) - len(kept)
+                emails = kept
+                if not emails:
+                    messagebox.showinfo(
+                        "Verify list",
+                        f"All addresses in '{lst['name']}' were verified "
+                        f"within the last {days} days -- nothing to do. "
+                        "Turn off 'Skip already verified' in Settings to "
+                        "re-verify them.")
+                    return
+            self.nb.select(3)
+            self._start_bulk(emails, source=lst["name"], list_id=lst["id"],
+                             skipped=skipped)
+
+        def _delete_list(self):
+            lst = self._selected_list()
+            if lst is None:
+                messagebox.showinfo("Delete list", "Select a list first.")
+                return
+            if not messagebox.askyesno("Delete list",
+                                       f"Delete list '{lst['name']}' "
+                                       f"({len(lst.get('emails', []))} addresses)?"):
+                return
+            self.store.data["lists"] = [item for item in self.store.data["lists"]
+                                        if item["id"] != lst["id"]]
+            self.store.save()
+            self.refresh_all()
+
+        # -- Results tab -----------------------------------------------------
+        def _build_results(self):
+            frame = self.tab_results
+            toolbar = ttk.Frame(frame)
+            toolbar.pack(fill="x", padx=8, pady=6)
+            ttk.Label(toolbar, text="Filter:").pack(side="left")
+            self._result_filter = ttk.Combobox(
+                toolbar, values=["All"] + VERDICTS, state="readonly", width=12)
+            self._result_filter.set("All")
+            self._result_filter.bind("<<ComboboxSelected>>",
+                                     lambda e: self._refresh_results())
+            self._result_filter.pack(side="left", padx=4)
+            ttk.Label(toolbar, text="Search:").pack(side="left", padx=(8, 2))
+            self._search_var = tk.StringVar()
+            self._search_var.trace_add("write", lambda *a: self._refresh_results())
+            ttk.Entry(toolbar, textvariable=self._search_var, width=26).pack(side="left")
+            ttk.Button(toolbar, text="Export CSV...",
+                       command=self._export_results).pack(side="left", padx=8)
+            ttk.Button(toolbar, text="Clear results",
+                       command=self._clear_results).pack(side="left")
+            self.bulk_status = ttk.Label(frame, text="Idle.")
+            self.bulk_status.pack(anchor="w", padx=8)
+            self.bulk_progress = ttk.Progressbar(frame, mode="determinate")
+            self.bulk_progress.pack(fill="x", padx=8, pady=2)
+            bulk_btns = ttk.Frame(frame)
+            bulk_btns.pack(fill="x", padx=8, pady=2)
+            self.bulk_pause_btn = ttk.Button(bulk_btns, text="Pause",
+                                             command=self._pause_bulk, state="disabled")
+            self.bulk_pause_btn.pack(side="left", padx=2)
+            self.bulk_resume_btn = ttk.Button(bulk_btns, text="Resume",
+                                              command=self._resume_bulk,
+                                              state="disabled")
+            self.bulk_resume_btn.pack(side="left", padx=2)
+            self.bulk_stop_btn = ttk.Button(bulk_btns, text="Stop",
+                                            command=self._stop_bulk,
+                                            state="disabled")
+            self.bulk_stop_btn.pack(side="left", padx=2)
+            self.result_frame, self.result_tree = self._make_tree(frame, [
+                ("email", "Email", 230, "w", True),
+                ("verdict", "Verdict", 80, "w", True),
+                ("reason", "Reason", 300, "w", True),
+                ("smtp", "SMTP", 50, "e", True),
+                ("mx", "MX host", 160, "w", True),
+                ("ms", "ms", 50, "e", True),
+            ])
+            self.result_frame.pack(fill="both", expand=True, padx=8, pady=4)
+            self.result_tree.bind("<Double-1>", self._show_result_detail)
+            self._results_empty_label = self._empty_label(frame, "No results yet. Verify one address, or "
+                              "import a list and verify it. Export is "
+                              "formula-safe for Excel.")
+
+        def _result_matches(self, item):
+            if not isinstance(item, dict):
+                return False
+            verdict_filter = self._result_filter.get() if self._result_filter else "All"
+            if verdict_filter != "All" and item.get("verdict") != verdict_filter:
+                return False
+            needle = self._search_var.get().strip().lower() if self._search_var else ""
+            if needle:
+                return needle in item.get("email", "").lower()
+            return True
+
+        def _filtered_results(self):
+            return [item for item in self.store.data.get("results", [])
+                    if self._result_matches(item)]
+
+        def _append_result_row(self, item, idx):
+            """Insert one row (append-only bulk updates, M9)."""
+            if not self._result_matches(item):
+                return
+            self.result_tree.insert("", "end", iid=f"r{idx}", values=(
+                item.get("email", ""), item.get("verdict", ""),
+                item.get("reason", ""),
+                "" if item.get("smtp_code") is None else item.get("smtp_code"),
+                item.get("mx_host", ""), item.get("duration_ms", "")),
+                tags=(item.get("verdict", "Unknown"),))
+            self._set_empty_visible(self._results_empty_label, False)
+
+        def _refresh_results(self):
+            tree = self.result_tree
+            for item in tree.get_children(""):
+                tree.delete(item)
+            for idx, item in enumerate(self.store.data.get("results", [])):
+                if not self._result_matches(item):
+                    continue
+                tree.insert("", "end", iid=f"r{idx}", values=(
+                    item.get("email", ""), item.get("verdict", ""),
+                    item.get("reason", ""),
+                    "" if item.get("smtp_code") is None else item.get("smtp_code"),
+                    item.get("mx_host", ""), item.get("duration_ms", "")),
+                    tags=(item.get("verdict", "Unknown"),))
+            self._set_empty_visible(self._results_empty_label,
+                                    not tree.get_children(""))
+            self._reapply_tree_sort(tree)
+
+        def _show_result_detail(self, event=None):
+            selection = self.result_tree.selection()
+            if not selection:
+                return
+            try:
+                index = int(selection[0][1:])
+            except (ValueError, IndexError):
+                return
+            results = self.store.data.get("results", [])
+            if index >= len(results):
+                return
+            item = results[index]
+            dlg = tk.Toplevel(self)
+            dlg.title("Result: {}".format(item.get("email", "")))
+            dlg.geometry("560x380")
+            text = self._themed_text(dlg, wrap="word")
+            text.pack(fill="both", expand=True, padx=8, pady=8)
+            lines = [
+                "Email: {}".format(item.get("email", "")),
+                "Verdict: {}".format(item.get("verdict", "")),
+                "Reason: {}".format(item.get("reason", "")),
+                "Reason code: {}".format(item.get("reason_code", "")),
+                "SMTP code: %s" % (item.get("smtp_code")
+                                   if item.get("smtp_code") is not None else "-"),
+                "TLS: {}".format("yes (STARTTLS negotiated)" if item.get("tls") else "no"),
+                "MX host: %s" % (item.get("mx_host") or "-"),
+                "Duration: {} ms".format(item.get("duration_ms", "")),
+                "Checked at: {}".format(item.get("checked_at", "")),
+                "",
+                "Checks: " + ", ".join(f"{k}={v}"
+                                       for k, v in item.get("checks", {}).items()),
+            ]
+            text.insert("1.0", "\n".join(lines))
+            text.configure(state="disabled")
+            ttk.Button(dlg, text="Close", command=dlg.destroy).pack(pady=6)
+
+        def _export_results(self):
+            all_results = self.store.data.get("results", [])
+            if not all_results:
+                messagebox.showinfo("Export", "No results to export yet.")
+                return
+            # Export the filtered view when a filter/search is
+            # active (L5); otherwise export everything.
+            filtered = self._filtered_results()
+            if len(filtered) < len(all_results):
+                results = filtered
+                note = (f" (filtered view: {len(filtered)} of "
+                        f"{len(all_results)} results)")
+            else:
+                results = all_results
+                note = ""
+            path = filedialog.asksaveasfilename(
+                title="Export results CSV", defaultextension=".csv",
+                filetypes=[("CSV", "*.csv")])
+            if not path:
+                return
+            try:
+                count = write_results_csv(results, path)
+            except OSError as exc:
+                messagebox.showerror("Export", f"Could not write file: {exc}")
+                return
+            messagebox.showinfo("Export", f"{count} results exported to {path}.{note}")
+
+        def _clear_results(self):
+            if not self.store.data.get("results"):
+                return
+            if not messagebox.askyesno("Clear results",
+                                       "Delete all stored results?"):
+                return
+            self.store.data["results"] = []
+            self.store.save()
+            self.refresh_all()
+
+        # -- Bulk wiring -----------------------------------------------------
+        def _update_bulk_buttons(self, mode):
+            """Button states that tell the truth (L8): idle -- all
+            disabled; running -- Pause/Stop on; paused -- Resume/Stop on."""
+            states = {
+                "idle": ("disabled", "disabled", "disabled"),
+                "running": ("normal", "disabled", "normal"),
+                "paused": ("disabled", "normal", "normal"),
+            }
+            pause, resume, stop = states.get(mode, states["idle"])
+            self.bulk_pause_btn.config(state=pause)
+            self.bulk_resume_btn.config(state=resume)
+            self.bulk_stop_btn.config(state=stop)
+
+        def _start_bulk(self, emails, source="", list_id=None, skipped=0):
+            if self._bulk_running:
+                return
+            verifier = Verifier(settings=self.settings)
+            self.bulk = BulkVerifier(
+                verifier, emails,
+                on_result=lambda r: self.after(0, self._on_bulk_result, r),
+                on_progress=lambda d, t: self.after(0, self._on_bulk_progress, d, t),
+                on_done=lambda s: self.after(0, self._on_bulk_done, s),
+                concurrency=self.settings.get("concurrency", 3),
+                courtesy_delay=self.settings.get("courtesy_delay", 1.0))
+            self._bulk_running = True
+            self._bulk_list_id = list_id
+            self._bulk_skipped = skipped
+            self._update_bulk_buttons("running")
+            if hasattr(self, "bulk_progress"):
+                self.bulk_progress["maximum"] = max(1, self.bulk.total)
+                self.bulk_progress["value"] = 0
+            self.bulk_status.config(text=f"Verifying {source or 'list'}: "
+                                    f"0/{self.bulk.total} ...")
+            self.bulk.start()
+
+        def _on_bulk_result(self, result):
+            # Append-only: one row per result, no full rebuild (M9).
+            idx = len(self.store.data["results"])
+            self.store.data["results"].append(result)
+            self._append_result_row(result, idx)
+            if idx % 10 == 9:
+                self._refresh_dashboard_text()
+
+        def _on_bulk_progress(self, done, total):
+            self.bulk_status.config(text=f"Verifying: {done}/{total} ...")
+            if hasattr(self, "bulk_progress"):
+                self.bulk_progress["maximum"] = max(1, total)
+                self.bulk_progress["value"] = done
+
+        def _on_bulk_done(self, summary):
+            self._bulk_running = False
+            self._update_bulk_buttons("idle")
+            if hasattr(self, "bulk_progress"):
+                self.bulk_progress["value"] = summary.get("done", 0)
+            # Record per-list verification status (L9).
+            if self._bulk_list_id:
+                for lst in self.store.data.get("lists", []):
+                    if lst.get("id") == self._bulk_list_id:
+                        lst["last_verified"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                        lst["last_counts"] = dict(summary.get("counts", {}))
+                        break
+                self._bulk_list_id = None
+            try:
+                self.store.save()
+            except OSError:
+                pass
+            counts = summary.get("counts", {})
+            status = (f"Done: {summary.get('done', 0)} checked "
+                      f"({summary.get('duplicates', 0)} duplicates skipped). "
+                      + ", ".join(f"{v} {counts.get(v, 0)}"
+                                  for v in VERDICTS if counts.get(v, 0)))
+            if self._bulk_skipped:
+                status += f" ({self._bulk_skipped} already verified, skipped.)"
+                self._bulk_skipped = 0
+            self.bulk_status.config(text=status)
+            self.refresh_all()
+
+        def _pause_bulk(self):
+            if self.bulk:
+                self.bulk.pause()
+                self._update_bulk_buttons("paused")
+                self.bulk_status.config(text="Paused.")
+
+        def _resume_bulk(self):
+            if self.bulk:
+                self.bulk.resume()
+                self._update_bulk_buttons("running")
+                self.bulk_status.config(text="Resumed.")
+
+        def _stop_bulk(self):
+            if self.bulk:
+                self.bulk.stop()
+                self._update_bulk_buttons("idle")
+                self.bulk_status.config(text="Stopping...")
+
+        # -- Settings --------------------------------------------------------
+        def _build_settings(self):
+            frame = self.tab_settings
+            # Scrollable: the settings list grew past the window
+            # height in v1.1 (9 rows + 4 checkbuttons + theme +
+            # buttons + info). A canvas keeps every row reachable
+            # at the 540 px minimum height.
+            pal = THEMES[self._theme]
+            self._settings_canvas = tk.Canvas(frame, highlightthickness=0,
+                                              bg=pal["bg"])
+            vsb = ttk.Scrollbar(frame, orient="vertical",
+                                command=self._settings_canvas.yview)
+            self._settings_canvas.configure(yscrollcommand=vsb.set)
+            self._settings_canvas.pack(side="left", fill="both", expand=True)
+            vsb.pack(side="right", fill="y")
+            inner = ttk.Frame(self._settings_canvas)
+            self._settings_window = self._settings_canvas.create_window(
+                (0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda _e: self._settings_canvas.configure(
+                scrollregion=self._settings_canvas.bbox("all")))
+            self._settings_canvas.bind(
+                "<Configure>",
+                lambda e: self._settings_canvas.itemconfig(
+                    self._settings_window, width=e.width))
+            self._settings_canvas.bind("<MouseWheel>", self._settings_scroll)
+            self._settings_canvas.bind("<Button-4>", self._settings_scroll)
+            self._settings_canvas.bind("<Button-5>", self._settings_scroll)
+            grid = ttk.Frame(inner)
+            grid.pack(fill="x", padx=8, pady=8)
+            self._setting_vars = {}
+            rows = [
+                ("probe_sender", "Probe sender (MAIL FROM):",
+                 "An address on a domain you own. The probe never sends mail."),
+                ("dns_server", "DNS server:",
+                 "UDP DNS server for MX/TXT lookups (default 8.8.8.8)."),
+                ("smtp_port", "SMTP port:",
+                 "Probe port -- 25 is the default. Try 587 with STARTTLS "
+                 "if port 25 is blocked on your network."),
+                ("smtp_timeout", "SMTP timeout (seconds):", "Per-probe TCP timeout."),
+                ("dns_timeout", "DNS timeout (seconds):", "Per DNS query timeout."),
+                ("dns_retries", "DNS retries:", "Retries per DNS query."),
+                ("concurrency", "Bulk concurrency (1-10):", "Parallel probe workers."),
+                ("courtesy_delay", "Courtesy delay (seconds):",
+                 "Wait between probes to the same domain."),
+                ("skip_verified_days", "Skip re-verify within (days):",
+                 "Only used when 'Skip already verified' below is on."),
+            ]
+            for row, (key, label, hint) in enumerate(rows):
+                ttk.Label(grid, text=label).grid(row=row, column=0, sticky="w", pady=3)
+                var = tk.StringVar(value=str(self.settings.get(key, "")))
+                self._setting_vars[key] = var
+                ttk.Entry(grid, textvariable=var, width=28).grid(
+                    row=row, column=1, sticky="w", pady=3, padx=6)
+                ttk.Label(grid, text=hint, wraplength=360).grid(
+                    row=row, column=2, sticky="w", pady=3)
+            check_row = len(rows)
+            self._catchall_var = tk.BooleanVar(
+                value=bool(self.settings.get("catch_all_probe", True)))
+            ttk.Checkbutton(grid, text="Catch-all probe (one random address per domain)",
+                            variable=self._catchall_var).grid(
+                row=check_row, column=0, columnspan=3, sticky="w", pady=3)
+            self._spf_var = tk.BooleanVar(
+                value=bool(self.settings.get("check_spf_dmarc", True)))
+            ttk.Checkbutton(grid, text="Check SPF / DMARC TXT records",
+                            variable=self._spf_var).grid(
+                row=check_row + 1, column=0, columnspan=3, sticky="w", pady=3)
+            self._starttls_var = tk.BooleanVar(
+                value=bool(self.settings.get("use_starttls", False)))
+            ttk.Checkbutton(grid, text="Offer STARTTLS when the server advertises it",
+                            variable=self._starttls_var).grid(
+                row=check_row + 2, column=0, columnspan=3, sticky="w", pady=3)
+            self._skip_var = tk.BooleanVar(
+                value=bool(self.settings.get("skip_verified", False)))
+            ttk.Checkbutton(grid, text="Skip addresses already verified (within the days above)",
+                            variable=self._skip_var).grid(
+                row=check_row + 3, column=0, columnspan=3, sticky="w", pady=3)
+            ttk.Label(grid, text="Theme:").grid(row=check_row + 4, column=0,
+                                                sticky="w", pady=3)
+            self._theme_var = tk.StringVar(value=self._theme)
+            ttk.Combobox(grid, textvariable=self._theme_var,
+                         values=["Light", "Dark"], state="readonly",
+                         width=12).grid(row=check_row + 4, column=1, sticky="w")
+            btns = ttk.Frame(inner)
+            btns.pack(fill="x", padx=8, pady=6)
+            ttk.Button(btns, text="Save settings",
+                       command=self._save_settings).pack(side="left", padx=2)
+            ttk.Button(btns, text="Backup data",
+                       command=self._backup_data).pack(side="left", padx=2)
+            ttk.Button(btns, text="Restore data...",
+                       command=self._restore_data).pack(side="left", padx=2)
+            ttk.Button(btns, text="Toggle theme (Ctrl+T)",
+                       command=self._toggle_theme).pack(side="left", padx=2)
+            info = (f"Data file: {self.store.data_file}\nSchema v{SCHEMA_VERSION}. "
+                    "Backups keep the newest 7 in "
+                    "backups/. Data is stored locally only -- nothing is "
+                    "uploaded anywhere.")
+            self._empty_label(inner, info)
+
+        def _settings_scroll(self, event):
+            """Mouse-wheel scrolling for the Settings canvas."""
+            if getattr(event, "num", None) == 4:
+                self._settings_canvas.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5:
+                self._settings_canvas.yview_scroll(1, "units")
+            elif getattr(event, "delta", 0):
+                self._settings_canvas.yview_scroll(
+                    -1 if event.delta > 0 else 1, "units")
+
+        def _save_settings(self):
+            errors = []
+            for key, var in self._setting_vars.items():
+                raw = var.get().strip()
+                if key in ("smtp_timeout", "dns_timeout", "dns_retries", "concurrency",
+                           "smtp_port", "skip_verified_days"):
+                    try:
+                        value = int(raw)
+                    except ValueError:
+                        errors.append(f"{key} must be a whole number.")
+                        continue
+                    if key == "concurrency":
+                        value = max(1, min(10, value))
+                    elif key in ("smtp_timeout", "dns_timeout"):
+                        value = max(1, min(120, value))
+                    elif key == "smtp_port":
+                        value = max(1, min(65535, value))
+                    elif key == "skip_verified_days":
+                        value = max(1, min(365, value))
+                    else:
+                        value = max(0, min(5, value))
+                    self.settings[key] = value
+                elif key == "courtesy_delay":
+                    try:
+                        self.settings[key] = max(0.0, min(60.0, float(raw)))
+                    except ValueError:
+                        errors.append("courtesy_delay must be a number.")
+                elif key == "probe_sender":
+                    ok, _code, _reason = validate_syntax(raw)
+                    if not ok:
+                        errors.append("Probe sender is not a valid email address.")
+                    else:
+                        self.settings[key] = raw
+                else:
+                    self.settings[key] = raw
+            self.settings["catch_all_probe"] = bool(self._catchall_var.get())
+            self.settings["check_spf_dmarc"] = bool(self._spf_var.get())
+            self.settings["use_starttls"] = bool(self._starttls_var.get())
+            self.settings["skip_verified"] = bool(self._skip_var.get())
+            theme = self._theme_var.get()
+            if theme in THEMES and theme != self._theme:
+                self._theme = theme
+                self.settings["theme"] = theme
+            try:
+                self.store.save()
+            except OSError as exc:
+                errors.append(f"Could not save: {exc}")
+            self._apply_theme()
+            if errors:
+                messagebox.showwarning("Settings", "\n".join(errors))
+            else:
+                messagebox.showinfo("Settings", "Settings saved.")
+
+        # -- data actions / dialogs ------------------------------------------
+        def _backup_data(self):
+            try:
+                dest = self.store.backup()
+            except OSError as exc:
+                messagebox.showerror("Backup", f"Backup failed: {exc}")
+                return
+            messagebox.showinfo("Backup", f"Backup saved to:\n{dest}")
+
+        def _restore_data(self):
+            path = filedialog.askopenfilename(
+                title="Restore data",
+                filetypes=[("JSON backup", "*.json"), ("All files", "*.*")])
+            if not path:
+                return
+            if not messagebox.askyesno(
+                    "Restore data",
+                    "Replace the current data with this backup? A safety "
+                    "copy of the current data is kept first."):
+                return
+            try:
+                safety = self.store.restore(path)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Restore", f"Restore failed: {exc}")
+                return
+            self.settings = self.store.data["settings"]
+            self._theme = self.settings.get("theme", "Light")
+            self.refresh_all()
+            self._apply_theme()
+            messagebox.showinfo("Restore", f"Data restored. Safety copy kept at:\n{safety}")
+
+        def _show_about(self):
+            messagebox.showinfo(
+                "About EmailVerifier Pro",
+                f"EmailVerifier Pro v{APP_VERSION} by Tetra Technology.\n\n"
+                "Syntax + DNS + SMTP handshake verification. "
+                "No email is ever sent.\n\n"
+                "Licensed under the Apache License 2.0.")
+
+        def _show_responsible_use(self):
+            messagebox.showinfo(
+                "Responsible use",
+                "Verify only lists you own or have consent to contact, "
+                "and respect provider terms.\n\n"
+                "Probes are a polite handshake that stops before any "
+                "message is sent. Keep concurrency low and the courtesy "
+                "delay on -- hammering a mail server is not polite, and "
+                "many providers block probes, so Unknown is a normal, "
+                "honest result.")
+
+        def refresh_all(self):
+            self._refresh_dashboard_text()
+            self._refresh_lists()
+            self._refresh_results()
+
+        def _on_close(self):
+            if self._bulk_running and self.bulk is not None:
+                self.bulk.stop()
+                # Let in-flight results land before saving (I5):
+                # the watcher joins the workers, then on_done saves.
+                self.bulk.wait(timeout=2.0)
+            try:
+                self.store.save()
+            except OSError:
+                pass
+            self.destroy()
+
+
+def main(argv=None):
+    if tk is None:
+        sys.stderr.write("Tkinter is not available. Install Python 3.9+ "
+                         "with Tkinter (python.org installer includes it).\n")
+        return 2
+    app = App()
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

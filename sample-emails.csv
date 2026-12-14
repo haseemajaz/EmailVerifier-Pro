@@ -1,0 +1,10 @@
+email,name,company
+sara@example.com,Sara,Acme Ltd
+ahmed@example.com,Ahmed,Northwind Traders
+maria@example.com,Maria,Contoso Ltd
+john@example.com,John,Fabrikam Inc
+fatima@example.com,Fatima,Blue Sky Co
+not-an-email,Bad Row,Nowhere Inc
+ghostuser@example.com,Ghost,Nowhere Inc
+support@example.com,Support Desk,Acme Ltd
+tempuser@mailinator.com,Temp User,Nowhere Inc

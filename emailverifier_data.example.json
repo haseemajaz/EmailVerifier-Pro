@@ -1,0 +1,53 @@
+{
+  "lists": [
+    {
+      "created": "2026-12-15 04:00",
+      "duplicates_removed": 0,
+      "emails": [
+        "sara@example.com",
+        "ahmed@example.com"
+      ],
+      "id": "example-list-1",
+      "last_counts": {},
+      "last_verified": "",
+      "name": "sample-emails"
+    }
+  ],
+  "results": [
+    {
+      "checked_at": "2026-12-15 04:00:00",
+      "checks": {
+        "disposable": false,
+        "free": false,
+        "mx": true,
+        "role": false,
+        "syntax": true
+      },
+      "duration_ms": 120,
+      "email": "sara@example.com",
+      "mx_host": "mail.example.com",
+      "reason": "The mail server accepted the address.",
+      "reason_code": "smtp_250",
+      "smtp_code": 250,
+      "tls": false,
+      "verdict": "Valid"
+    }
+  ],
+  "schema_version": 1,
+  "settings": {
+    "catch_all_probe": true,
+    "check_spf_dmarc": true,
+    "concurrency": 3,
+    "courtesy_delay": 1.0,
+    "dns_retries": 2,
+    "dns_server": "8.8.8.8",
+    "dns_timeout": 5,
+    "probe_sender": "verify@example.com",
+    "skip_verified": false,
+    "skip_verified_days": 30,
+    "smtp_port": 25,
+    "smtp_timeout": 10,
+    "theme": "Light",
+    "use_starttls": false
+  }
+}

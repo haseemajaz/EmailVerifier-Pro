@@ -1,0 +1,63 @@
+# Windows Acceptance Checklist — EmailVerifier Pro v1.1.0
+
+Run this once on a real Windows PC before trusting bulk results.
+It is not yet run for v1.1.0 — that is stated in the README.
+
+## Setup
+
+1. Unzip the release into its own folder (not inside the zip).
+2. `py --version` — Python 3.9+ from python.org, "Add Python to
+   PATH" ticked.
+3. Double-click `RUN.bat`. The app opens on the Dashboard tab.
+
+## Checks
+
+1. **Starts cleanly.** No error dialog; Dashboard shows
+   "Results stored: 0" and the first-run checklist.
+2. **Probe sender.** Settings tab: set the probe sender to an
+   address on a domain you own. Save settings — no warning.
+3. **Known-good address.** Verify tab: verify an address you
+   know exists (e.g. your own). Expect Valid — or Risky if the
+   domain is catch-all, or Unknown if the server blocks probes.
+   Record the verdict; it must match the server's behaviour,
+   not a guess.
+4. **Known-bad address.** Verify a made-up address at a domain
+   you control (e.g. `nosuchperson12345@<your-domain>`). Expect
+   Invalid — unless the domain is catch-all, in which case
+   expect Risky.
+5. **Bad syntax.** Verify `not-an-email`. Expect Invalid with a
+   syntax reason code.
+6. **Disposable.** Verify an address at `mailinator.com`.
+   Expect Disposable.
+7. **Sample list.** Lists tab: import `sample-emails.csv`.
+   Expect 9 addresses imported (the bad-syntax row is imported
+   as text and reports Invalid when verified — import does not
+   filter). Verify the list; check pause/resume/stop work and
+   the Results tab fills in.
+8. **Export.** Results tab: export CSV, open in Excel. Check
+   no cell starts a formula (the bad-syntax row's reason is
+   plain text).
+9. **Theme.** Ctrl+T twice: Dark then Light, window stays usable.
+10. **Backup/restore.** Backup data, then restore the backup;
+    results are still there afterwards.
+11. **Restart.** Close and reopen: lists and results persist.
+12. **Single verify does not freeze.** Verify an address: the
+    window stays responsive while the probe runs, and Cancel
+    returns control (the result is discarded).
+13. **Verdict colours and progress.** Verify a list: rows are
+    coloured by verdict, the progress bar fills, and Pause /
+    Resume / Stop are only enabled while a bulk run is active.
+14. **Import summary.** Import a semicolon-delimited CSV with an
+    "E-mail Address" header: the right column is used and the
+    summary reports any rows that did not look like addresses.
+15. **Port 25 blocked?** Only if your network blocks it: set
+    SMTP port 587 + STARTTLS in Settings and verify one
+    address again; the detail dialog must say TLS yes or no
+    honestly, never claim TLS it did not negotiate.
+
+## Sign-off
+
+- Date / PC / Windows version:
+- Probe sender used:
+- Known-good verdict / Known-bad verdict:
+- Any step that did not match:

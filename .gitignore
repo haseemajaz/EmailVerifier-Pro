@@ -1,0 +1,11 @@
+# Local data (never commit a user's lists or results)
+emailverifier_data.json
+emailverifier_data.json.bak
+*.safety-*
+backups/
+# Release artefacts (built by tools/package_release.py)
+EmailVerifier-Pro-*.zip
+SHA256SUMS.txt
+# Python caches
+__pycache__/
+*.pyc

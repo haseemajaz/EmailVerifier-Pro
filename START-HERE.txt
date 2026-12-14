@@ -1,0 +1,40 @@
+EmailVerifier Pro v1.1.0 by Tetra Technology
+=========================================
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+
+A desktop email verifier. It NEVER sends an email - it checks
+syntax, DNS and the mail server's own answer to a polite
+handshake probe.
+
+WHAT IS INSIDE
+--------------
+emailverifier-pro.py    The app itself (v1.1.0)
+                        Python 3.9+, standard library only, no pip installs.
+RUN.bat                 Windows launcher - double-click this to start.
+README-FIRST-RUN.txt    First-run guide: Python, probe sender, first checks.
+CHANGELOG-v1.1.txt      What is in v1.1.0, and its honest limits.
+README.md               Full documentation.
+SETTINGS.txt            Where your data lives, backup/restore.
+sample-emails.csv       Small sample list to test importing (fictional only).
+emailverifier_data.example.json
+                        Example of the settings/data file the app creates.
+                        EXAMPLE ONLY - the app creates the real
+                        emailverifier_data.json on first run.
+
+QUICK START (Windows)
+---------------------
+1. Unzip this folder, e.g. Documents\EmailVerifier\
+2. Check Python: press Win+R, type cmd, run: py --version
+   Need Python 3.9+. If missing, install from python.org and tick
+   "Add Python to PATH" (not the Microsoft Store version).
+3. Double-click RUN.bat, or run: py emailverifier-pro.py
+4. Dashboard shows the first-run checklist. Set your probe
+   sender in Settings (an address on a domain you own), verify
+   one address, then import a list.
+
+YOUR DATA
+---------
+The app creates emailverifier_data.json next to
+emailverifier-pro.py. It holds your lists, results and
+settings. Automatic rotating backups go to backups/.
+Use Dashboard > Backup data to back it up.

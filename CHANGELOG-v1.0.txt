@@ -1,0 +1,49 @@
+EmailVerifier Pro v1.0.0 — 15 December 2026
+============================================
+
+First release, by Tetra Technology. Single-file Python 3.9+
+Tkinter desktop app, standard library only, companion to
+MailForge Pro. No email is ever sent.
+
+Engine
+- Syntax validation (RFC 5322-ish, length limits, no consecutive
+  dots, IDN/punycode via stdlib idna codec).
+- Minimal DNS client over UDP (stdlib socket + struct): MX with
+  A/AAAA fallback, TXT for SPF/DMARC presence. Configurable
+  server, timeout, retries. No dnspython.
+- SMTP handshake probe (banner, EHLO/HELO, MAIL FROM, RCPT TO,
+  QUIT) parsing 250/550/551/553/450/451/452. Greylisting reads as
+  Risky; unreachable or blocking servers read as Unknown.
+- Catch-all detection: one random-address probe per domain,
+  cached. Accept-all domains report Risky, not Valid.
+- Curated disposable-domain list (~80), free-provider list,
+  role-account list. Verdicts: Valid, Invalid, Risky,
+  Disposable, Unknown, Role, Free — each with a reason code,
+  human reason, SMTP code, MX host and duration.
+
+Bulk
+- Threaded worker pool (1-10, default 3), pause/resume/stop,
+  progress, per-domain MX cache, courtesy delay, dedup on import.
+
+GUI and data
+- 5 tabs: Dashboard, Verify, Lists, Results, Settings. Light
+  and dark themes, sortable tables, Ctrl+1..5, F5, Ctrl+T.
+- Lists: TXT/CSV import, TLD filter, search, address view with
+  top-domain breakdown. Results: filter/search, detail dialog,
+  formula-safe CSV export.
+- Data in emailverifier_data.json (schema v1), atomic saves,
+  rotating backups (keep 7), backup/restore with safety copy.
+
+Tests and packaging
+- 109 unit tests (stdlib unittest, no network, DNS/SMTP fakes),
+  GUI smoke test, ruff bug-catching subsets, CI on
+  Ubuntu/Windows/macOS x Python 3.9/3.12/3.13/3.14, draft release
+  on tag push via one deterministic packaging script.
+
+Honest limits
+- SMTP probes are blocked by many providers, so Unknown is
+  common and normal. A Valid result is acceptance at probe time,
+  not a delivery guarantee.
+- Not yet verified on a real Windows PC: live SMTP verification
+  against a real MX, or the GUI on Windows. See
+  WINDOWS-ACCEPTANCE.md. No screenshot is shipped yet.
