@@ -1,7 +1,7 @@
-# Windows Acceptance Checklist — EmailVerifier Pro v1.1.0
+# Windows Acceptance Checklist — EmailVerifier Pro v1.2.0
 
 Run this once on a real Windows PC before trusting bulk results.
-It is not yet run for v1.1.0 — that is stated in the README.
+It is not yet run for v1.2.0 — that is stated in the README.
 
 ## Setup
 
@@ -38,6 +38,7 @@ It is not yet run for v1.1.0 — that is stated in the README.
    no cell starts a formula (the bad-syntax row's reason is
    plain text).
 9. **Theme.** Ctrl+T twice: Dark then Light, window stays usable.
+10. **Close mid-probe.** Start a verify, close the window while it is still running. No error dialog and no traceback on the console; the data file is intact when the app is opened again.
 10. **Backup/restore.** Backup data, then restore the backup;
     results are still there afterwards.
 11. **Restart.** Close and reopen: lists and results persist.

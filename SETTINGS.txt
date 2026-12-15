@@ -21,12 +21,16 @@ probe_sender      MAIL FROM used by SMTP probes. Use an address
                   on a domain you own; the default
                   verify@example.com is rejected by stricter servers.
 dns_server        UDP DNS server for MX/TXT lookups (default 8.8.8.8).
+dns_port          UDP/TCP DNS port (default 53).
 smtp_port         SMTP probe port (default 25). Try 587 with
                   STARTTLS if port 25 is blocked on your network.
 use_starttls      Offer STARTTLS when the server advertises it
                   (default off). TLS is only reported when it was
                   actually negotiated; a failed upgrade falls back
-                  to plain and is recorded.
+                  to plain and is recorded. After a successful
+                  upgrade the probe re-issues EHLO on the TLS
+                  connection (RFC 3207) before MAIL FROM, as most
+                  servers require.
 smtp_timeout      Per-probe TCP timeout, seconds (default 10).
 dns_timeout       Per DNS query timeout, seconds (default 5).
 dns_retries       Retries per DNS query (default 2).

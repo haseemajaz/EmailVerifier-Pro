@@ -1,4 +1,4 @@
-EmailVerifier Pro v1.1.0 by Tetra Technology - First Run
+EmailVerifier Pro v1.2.0 by Tetra Technology - First Run
 Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
 ========================================================================
 
@@ -44,8 +44,8 @@ honest result, not a fault in your list.
 STEP 5 - IMPORT A LIST
 ----------------------
 Lists tab > Import TXT/CSV. One address per line for TXT; for
-CSV the app finds the email column, or uses the first column.
-Comma, semicolon and tab delimiters are recognised, and the
+CSV the app finds the email column, or uses the column with
+the most '@' cells in a headerless file. Comma, semicolon and tab delimiters are recognised, and the
 import summary tells you how many rows did not look like
 addresses. Duplicates are removed on import. Try
 sample-emails.csv first - it contains fictional addresses only.

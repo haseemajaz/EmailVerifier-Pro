@@ -153,6 +153,7 @@ class FakeDns:
         self.dmarc_txt = dmarc_txt if dmarc_txt is not None else {}
         self.null_mx = set(null_mx or [])
         self.mx_calls = []
+        self.txt_calls = []
 
     def get_mx(self, domain):
         self.mx_calls.append(domain)
@@ -165,6 +166,7 @@ class FakeDns:
         return hosts, fallback, False
 
     def get_txt(self, domain):
+        self.txt_calls.append(domain)
         if domain.startswith("_dmarc."):
             return self.dmarc_txt.get(domain, [])
         return self.txt.get(domain, [])
@@ -884,7 +886,7 @@ class TestThemes(unittest.TestCase):
             self.assertIn(verdict, ev.VERDICT_COLOURS)
 
     def test_version_and_schema(self):
-        self.assertEqual(ev.APP_VERSION, "1.1.0")
+        self.assertEqual(ev.APP_VERSION, "1.2.0")
         self.assertEqual(ev.SCHEMA_VERSION, 1)
         self.assertEqual(ev.APP_OWNER, "Tetra Technology")
 
@@ -1135,8 +1137,13 @@ class TestDnsV11(unittest.TestCase):
 
 
 class TestSmtpStarttls(unittest.TestCase):
+    # Correct RFC 3207 sequence: banner, EHLO (2 lines), STARTTLS,
+    # 220, then a SECOND EHLO on the TLS connection (H1), MAIL
+    # FROM, RCPT TO, QUIT. The v1.1 script omitted the second
+    # EHLO and its reply, which is exactly why H1 was invisible.
     SCRIPT = ["220 mx.example.com ESMTP", "250-mx.example.com",
-              "250 STARTTLS", "220 Go ahead", "250 OK", "250 OK", "221 Bye"]
+              "250 STARTTLS", "220 Go ahead", "250 mx.example.com Hello",
+              "250 OK", "250 OK", "221 Bye"]
 
     def test_starttls_negotiated_when_advertised(self):
         holder = {}
@@ -1389,6 +1396,354 @@ class TestBulkPacing(unittest.TestCase):
         random_calls = [c for c in probe.calls if c.startswith("evprobe-")]
         self.assertEqual(len(random_calls), 1,
                          "catch-all probe must run once per domain even under concurrency")
+
+
+# v1.2 reproduction tests (one per audit finding; written
+# BEFORE the fix, each must fail on v1.1.0 and pass after)
+# ------------------------------------------------------------------
+def cname_rdata(target):
+    wire = b""
+    for label in target.rstrip(".").split("."):
+        encoded = label.encode("ascii")
+        wire += struct.pack("B", len(encoded)) + encoded
+    wire += b"\x00"
+    return wire
+
+
+class StatefulStarttlsSocket:
+    """Command-driven SMTP fake: 503s MAIL FROM until a second
+    EHLO is seen after STARTTLS (RFC 3207)."""
+
+    def __init__(self, fail_post_tls_ehlo=False):
+        self.sent = []
+        self._replies = ["220 mx.example.com ready"]
+        self._tls_done = False
+        self._ehlo_after_tls = False
+        self.fail_post_tls_ehlo = fail_post_tls_ehlo
+        self.connected_to = None
+
+    def settimeout(self, _timeout):
+        pass
+
+    def connect(self, addr):
+        self.connected_to = addr
+
+    def sendall(self, data):
+        cmd = data.decode("ascii", "replace").strip()
+        self.sent.append(cmd)
+        upper = cmd.upper()
+        if upper.startswith("EHLO") or upper.startswith("HELO"):
+            if self._tls_done:
+                self._ehlo_after_tls = True
+                if self.fail_post_tls_ehlo:
+                    self._replies.append("500 EHLO failed")
+                    return
+            self._replies.append("250-mx.example.com Hello")
+            self._replies.append("250 STARTTLS")
+        elif upper == "STARTTLS":
+            self._replies.append("220 Go ahead")
+            self._tls_done = True
+        elif upper.startswith("MAIL FROM"):
+            if self._tls_done and not self._ehlo_after_tls:
+                self._replies.append("503 Bad sequence of commands")
+            else:
+                self._replies.append("250 OK")
+        elif upper.startswith("RCPT TO"):
+            self._replies.append("250 OK")
+        elif upper == "QUIT":
+            self._replies.append("221 Bye")
+
+    def makefile(self, _mode):
+        return _StatefulStarttlsReader(self)
+
+    def close(self):
+        pass
+
+
+class _StatefulStarttlsReader:
+    def __init__(self, sock):
+        self.sock = sock
+
+    def readline(self):
+        if self.sock._replies:
+            return (self.sock._replies.pop(0) + "\r\n").encode("ascii")
+        return b""
+
+
+class TimeoutUdpSocket:
+    def settimeout(self, _timeout):
+        pass
+
+    def sendto(self, packet, _addr):
+        return len(packet)
+
+    def recvfrom(self, _size):
+        raise socket.timeout("timed out")
+
+    def close(self):
+        pass
+
+
+class RecordingUdpSocket:
+    def __init__(self):
+        self.sent = []
+
+    def settimeout(self, _timeout):
+        pass
+
+    def sendto(self, packet, _addr):
+        self.sent.append(packet)
+        return len(packet)
+
+    def recvfrom(self, _size):
+        raise socket.timeout("timed out")
+
+    def close(self):
+        pass
+
+
+class DotTolerantDns(FakeDns):
+    """Like a real DNS resolver: a trailing dot on the domain
+    does not stop the lookup."""
+
+    def get_mx_info(self, domain):
+        return super().get_mx_info(domain.rstrip("."))
+
+
+class RaisingTxtDns(FakeDns):
+    def get_txt(self, domain):
+        raise socket.timeout("timed out")
+
+
+class TestStarttlsPostEhloV12(unittest.TestCase):
+    def test_post_tls_ehlo_is_sent_before_mail_from(self):
+        holder = {}
+        probe = ev.SmtpProbe(
+            "mx.example.com", port=587, use_starttls=True,
+            socket_factory=lambda: holder.setdefault(
+                "sock", StatefulStarttlsSocket()),
+            ssl_context=FakeSslContext())
+        result = probe.probe("sara@example.com", "verify@example.com")
+        self.assertTrue(result["accepted"], result)
+        self.assertTrue(result["tls"])
+        sent = holder["sock"].sent
+        ehlo_count = sum(1 for c in sent
+                         if c.upper().startswith(("EHLO", "HELO")))
+        self.assertEqual(ehlo_count, 2,
+                         f"expected EHLO before and after STARTTLS, sent={sent}")
+        self.assertLess(sent.index("STARTTLS"),
+                        [i for i, c in enumerate(sent)
+                         if c.upper().startswith(("EHLO", "HELO"))][1])
+
+    def test_post_tls_ehlo_failure_is_honest_not_tls_failure(self):
+        holder = {}
+        probe = ev.SmtpProbe(
+            "mx.example.com", port=587, use_starttls=True,
+            socket_factory=lambda: holder.setdefault(
+                "sock", StatefulStarttlsSocket(fail_post_tls_ehlo=True)),
+            ssl_context=FakeSslContext())
+        result = probe.probe("sara@example.com", "verify@example.com")
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["error"], "ehlo_failed")
+        self.assertTrue(result["tls"],
+                        "TLS was negotiated; only the post-TLS EHLO failed")
+
+
+class TestTxtFailureAndCacheV12(unittest.TestCase):
+    def test_txt_timeout_returns_none_not_empty(self):
+        client = ev.DnsClient(socket_factory=TimeoutUdpSocket, retries=0)
+        self.assertIsNone(client.get_txt("example.com"))
+
+    def test_txt_timeout_verifier_reports_not_checked(self):
+        verifier = ev.Verifier(dns_client=RaisingTxtDns(),
+                                probe_factory=lambda _h: FakeProbe())
+        result = verifier.verify("sara@example.com")
+        self.assertIsNone(result["checks"].get("spf"))
+        self.assertIsNone(result["checks"].get("dmarc"))
+
+    def test_txt_lookups_cached_per_domain(self):
+        fake_dns = FakeDns(txt={"example.com": ["v=spf1 -all"]},
+                           dmarc_txt={"_dmarc.example.com": ["v=DMARC1; p=none"]})
+        verifier = ev.Verifier(dns_client=fake_dns,
+                                probe_factory=lambda _h: FakeProbe())
+        verifier.verify("a@example.com")
+        verifier.verify("b@example.com")
+        self.assertEqual(len(fake_dns.txt_calls), 2,
+                         f"TXT must be looked up once per domain, got {fake_dns.txt_calls}")
+
+
+class TestDoubleDotV12(unittest.TestCase):
+    def test_double_trailing_dot_invalid_end_to_end(self):
+        verifier = ev.Verifier(dns_client=DotTolerantDns(),
+                                probe_factory=lambda _h: FakeProbe())
+        result = verifier.verify("sara@example.com..")
+        self.assertEqual(result["verdict"], "Invalid")
+        self.assertEqual(result["reason_code"], "syntax_domain_dot")
+
+    def test_single_trailing_dot_still_valid(self):
+        verifier = ev.Verifier(dns_client=DotTolerantDns(),
+                                probe_factory=lambda _h: FakeProbe())
+        result = verifier.verify("sara@example.com.")
+        self.assertEqual(result["verdict"], "Valid")
+        self.assertEqual(result["email"], "sara@example.com")
+
+
+class TestImportColumnChoiceV12(unittest.TestCase):
+    def test_headerless_email_in_second_column(self):
+        emails, summary = ev.parse_import_detailed(
+            "Sara,sara@example.com\nBob,bob@example.com\n")
+        self.assertEqual(emails, ["sara@example.com", "bob@example.com"])
+        self.assertEqual(summary.get("column"), 1)
+
+    def test_headerless_email_in_first_column_still_works(self):
+        emails, summary = ev.parse_import_detailed(
+            "sara@example.com,Sara\nbob@example.com,Bob\n")
+        self.assertEqual(emails, ["sara@example.com", "bob@example.com"])
+        self.assertEqual(summary.get("column"), 0)
+
+    def test_short_rows_counted_invalid(self):
+        emails, summary = ev.parse_import_detailed(
+            "Name,Email\nSara\nBob,bob@example.com\n")
+        self.assertEqual(emails, ["bob@example.com"])
+        self.assertEqual([row for row, _cell in summary["invalid_rows"]], [2])
+
+
+class TestCnameV12(unittest.TestCase):
+    def test_cname_followed_for_a_fallback(self):
+        def responder(txid, qname, qtype):
+            if qtype == ev.DNS_TYPE_MX:
+                return make_dns_response(txid, qname, qtype, [])
+            if qname == "example.com":
+                return make_dns_response(
+                    txid, qname, qtype,
+                    [(5, cname_rdata("alias.example.net"))])
+            return make_dns_response(
+                txid, qname, qtype,
+                [(ev.DNS_TYPE_A, bytes([93, 184, 216, 34]))])
+
+        client = ev.DnsClient(socket_factory=lambda: FakeUdpSocket(responder))
+        hosts, fallback, null_mx = client.get_mx_info("example.com")
+        self.assertEqual(hosts, ["93.184.216.34"])
+        self.assertTrue(fallback)
+        self.assertFalse(null_mx)
+
+    def test_cname_loop_is_bounded(self):
+        def responder(txid, qname, qtype):
+            if qtype == ev.DNS_TYPE_MX:
+                return make_dns_response(txid, qname, qtype, [])
+            return make_dns_response(
+                txid, qname, qtype, [(5, cname_rdata(qname))])
+
+        client = ev.DnsClient(socket_factory=lambda: FakeUdpSocket(responder))
+        hosts, _fallback, _null = client.get_mx_info("example.com")
+        self.assertEqual(hosts, [])
+
+    def test_tcp_reply_wrong_txid_rejected(self):
+        def responder(_txid, qname, qtype):
+            return make_dns_response(
+                9999, qname, qtype,
+                [(ev.DNS_TYPE_MX, mx_rdata(10, "mail.example.com"))])
+
+        client = ev.DnsClient(tcp_socket_factory=lambda: FakeTcpSocket(responder))
+        with self.assertRaises(ValueError) as ctx:
+            client.query_tcp("example.com", ev.DNS_TYPE_MX)
+        self.assertIn("transaction id", str(ctx.exception))
+
+
+class TestDnsTxidV12(unittest.TestCase):
+    def test_fresh_txid_per_retry(self):
+        sock = RecordingUdpSocket()
+        client = ev.DnsClient(socket_factory=lambda: sock, retries=2)
+        with self.assertRaises(socket.timeout):
+            client.query("example.com", ev.DNS_TYPE_A)
+        self.assertEqual(len(sock.sent), 3)
+        txids = {packet[:2] for packet in sock.sent}
+        self.assertEqual(len(txids), 3, "each retry must use a fresh txid")
+
+
+class TestStoreShapeV12(TempStoreCase):
+    def _write_data(self, payload):
+        with open(ev.DATA_FILE, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+
+    def test_string_emails_dropped_not_split(self):
+        self._write_data({"schema_version": 1, "settings": {},
+                          "lists": [{"id": "l1", "name": "A", "emails": "abc"}],
+                          "results": []})
+        store = ev.Store()
+        self.assertEqual(store.data["lists"][0]["emails"], [])
+        self.assertIn("emails", store.load_warning)
+
+    def test_duplicate_list_ids_regenerated(self):
+        self._write_data({"schema_version": 1, "settings": {},
+                          "lists": [{"id": "dup", "name": "A",
+                                     "emails": ["a@example.com"]},
+                                    {"id": "dup", "name": "B",
+                                     "emails": ["b@example.com"]}],
+                          "results": []})
+        store = ev.Store()
+        ids = [lst["id"] for lst in store.data["lists"]]
+        self.assertEqual(len(set(ids)), 2, f"list ids must be unique: {ids}")
+        self.assertEqual(
+            [lst["name"] for lst in store.data["lists"]], ["A", "B"])
+
+    def test_future_schema_restore_refused(self):
+        store = ev.Store()
+        store.data["lists"] = [ev.new_list("Original", ["a@example.com"])]
+        store.save()
+        bad = os.path.join(self.tmp.name, "future.json")
+        with open(bad, "w", encoding="utf-8") as fh:
+            json.dump({"schema_version": 99, "settings": {},
+                       "lists": [], "results": []}, fh)
+        with self.assertRaises(ValueError):
+            store.restore(bad)
+        self.assertEqual(len(store.data["lists"]), 1)
+
+    def test_future_schema_payload_rejected(self):
+        with self.assertRaises(ValueError):
+            ev.validate_data_payload({"schema_version": 99, "settings": {},
+                                      "lists": [], "results": []})
+
+    def test_prune_keeps_newest_by_mtime(self):
+        store = ev.Store()
+        directory = store._backup_dir()
+        os.makedirs(directory, exist_ok=True)
+        base = 1_700_000_000
+        # Eight backups; the suffixed same-stamp file is the OLDEST
+        # by mtime even though it sorts late lexicographically.
+        names = []
+        for i in range(1, 8):
+            name = f"emailverifier-backup-2026-12-15_12000{i}.json"
+            names.append(name)
+        names.append("emailverifier-backup-2026-12-15_120008-2.json")
+        for i, name in enumerate(names):
+            path = os.path.join(directory, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            # Oldest mtime on the suffixed file, newest on stamp 01.
+            mtime = base + (100 if i == 7 else 200 + i)
+            os.utime(path, (mtime, mtime))
+        store._prune_backups()
+        remaining = sorted(os.listdir(directory))
+        self.assertEqual(len(remaining), 7)
+        self.assertNotIn("emailverifier-backup-2026-12-15_120008-2.json",
+                         remaining)
+        self.assertIn("emailverifier-backup-2026-12-15_120001.json",
+                      remaining)
+
+
+class TestSyntaxPunycodeV12(unittest.TestCase):
+    def test_punycode_tld_accepted(self):
+        self.assertTrue(ev.validate_syntax("sara@example.xn--p1ai")[0])
+
+    def test_numeric_tld_still_rejected(self):
+        self.assertFalse(ev.validate_syntax("sara@example.123")[0])
+
+    def test_normalise_email_used_by_verify(self):
+        verifier, _dns, _probe = make_verifier()
+        result = verifier.verify("Sara@Example.COM")
+        self.assertEqual(result["email"], "Sara@example.com")
+        self.assertEqual(result["verdict"], "Valid")
 
 
 if __name__ == "__main__":

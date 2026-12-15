@@ -1,0 +1,136 @@
+EmailVerifier Pro v1.2.0 — 15 December 2026
+============================================
+
+STARTTLS correctness, engine and data-shape hardening, and
+workflow polish, by Tetra Technology. Single-file Python 3.9+
+Tkinter desktop app, standard library only, companion to
+MailForge Pro. No email is ever sent. v1.1.0 data loads
+unchanged (schema v1).
+
+A — STARTTLS correctness
+- After a STARTTLS upgrade the probe now re-issues EHLO on the
+  TLS connection (RFC 3207) before MAIL FROM. v1.1 sent MAIL
+  FROM straight after the handshake, which most servers answer
+  with 503 — so the v1.1 headline feature (port 587 +
+  STARTTLS) worked in fakes and plausibly failed in the wild.
+  A failed post-TLS EHLO falls back to HELO and is reported
+  honestly as "ehlo_failed", not as a TLS failure.
+- A failed SPF/DMARC TXT lookup is now reported as "not
+  checked", not "not found": DnsClient.get_txt() returns None
+  on a timeout / refused / failed lookup, distinct from []
+  (no TXT records). A transient DNS failure no longer reads
+  as a definitive "this domain publishes no SPF/DMARC".
+- SPF/DMARC TXT lookups are cached per domain (same lock and
+  lifetime as the MX / catch-all caches): a bulk run of 1,000
+  addresses on one domain no longer issues ~2,000 redundant
+  TXT queries.
+
+B — Engine and data-shape hardening
+- A double trailing dot (sara@example.com..) is now Invalid
+  end to end: verify() validates the address exactly as typed
+  instead of stripping a dot first and letting
+  validate_syntax() strip a second one. A single trailing dot
+  is still a valid FQDN.
+- Headerless CSV import now picks the column with the most
+  '@' cells instead of always taking column 0: a headerless
+  "Sara,sara@example.com" file imports the addresses, not the
+  names. The chosen column is reported in the import summary.
+- A CNAME answer is now followed (max 3 hops) instead of
+  reading as "no MX": an MX exchange or A/AAAA fallback
+  reached via CNAME is a referral, not an absence. A CNAME
+  loop terminates instead of looping.
+- DNS transaction ids are validated on the TCP path too (a
+  reply with the wrong txid is rejected), and every UDP retry
+  now uses a fresh txid instead of re-sending the same one.
+- Store.load() now requires list "emails" to be a list (a
+  hand-edited "emails": "abc" used to become ['a', 'b', 'c'])
+  and de-duplicates list ids on load (two lists sharing an id
+  used to raise TclError and kill the Lists refresh).
+- Numeric-column sorting is now per cell: numerics sort
+  numerically and blank cells sort last, in both directions.
+  One blank SMTP code no longer forces the whole column to
+  sort lexicographically.
+- A restore whose schema_version is newer than this app
+  supports is refused explicitly instead of being silently
+  accepted.
+- New dns_port setting (default 53): the DNS server port is
+  now configurable, like the SMTP port. EDNS0 was considered
+  and not added in this cycle.
+- Bulk queue is now a deque instead of list.pop(0).
+
+C — Visual and workflow
+- Closing the window mid-probe is now safe: the close handler
+  marks the window closed, cancels the single verify and
+  waits briefly for its thread, and every worker-thread
+  callback discards its result instead of touching dead
+  widgets. No more TclError traceback on close, and no result
+  landing after the save is lost.
+- The "View addresses" dialog now has vertical and horizontal
+  scrollbars, like every other long view.
+- Settings mouse-wheel scrolling now works over the inner
+  frame's entries and checkbuttons, not only over the canvas.
+- The Dashboard first-run checklist's first line is now
+  always "[x] App started" instead of reading as a task the
+  user has not done.
+- Toggling the theme no longer raises when the data file
+  cannot be saved (read-only file / full disk): the theme
+  change still applies in memory.
+- The address is now stored with its domain lower-cased and
+  the local part as typed (normalise_email() was dead code;
+  it is now wired into verify()).
+- Punycode TLDs are accepted: sara@example.xn--p1ai (.рф) is
+  no longer Invalid "domain_tld".
+- Backup pruning now keeps the newest 7 by modification time,
+  not bare filename, so same-second suffixed backups prune in
+  chronological order.
+- Short CSV rows are now counted as invalid in the import
+  summary instead of being silently skipped.
+- The Dashboard now shows a compact per-verdict text bar
+  scaled to the largest verdict, next to the counts.
+
+D — Docs, repo surface and publish readiness
+- .gitignore now covers .ruff_cache/.
+- Action SHA currency could not be checked in this cycle
+  (GitHub's unauthenticated API was rate-limited), so the
+  pinned checkout v7 / setup-python v7 SHAs are unchanged --
+  the same SHAs MailForge Pro uses.
+- README / README-FIRST-RUN / SETTINGS / START-HERE /
+  WINDOWS-ACCEPTANCE updated for the new behaviour
+  (post-TLS EHLO, TXT "not checked", CSV column choice,
+  dns_port, close safety).
+- CHANGELOG-v1.2.txt added; APP_VERSION is 1.2.0.
+
+Tests and packaging
+- 176 unit tests (stdlib unittest, no network, DNS/SMTP fakes),
+  up from 154 — every finding in the v1.2 audit that
+  reproduced has a regression test, including a stateful
+  STARTTLS fake that 503s MAIL FROM until a second EHLO is
+  seen. GUI smoke test, ruff bug-catching subsets, CI on 9 legs
+  (Ubuntu 3.9/3.12/3.13/3.14, Windows 3.9/3.12/3.13/3.14,
+  macOS 3.12), draft release on tag push via one deterministic
+  packaging script.
+
+Reproduction notes (audit findings, checked one by one)
+- Reproduced and fixed: H1 (post-TLS EHLO), M1 (double dot),
+  M2 (TXT failure), M3 (TXT cache), M4 (headerless CSV
+  column), M5 (CNAME), M6 (close race), M7 (list shape),
+  M8 (numeric sort), M9 (TCP txid), L1 (.gitignore), L2
+  (dialog scrollbars), L3 (Settings wheel), L4 (checklist
+  line), L5 (fresh txid), L6 (DNS port; EDNS0 carried
+  forward), L7 (normalise_email wired in), L8 (punycode
+  TLD), L9 (prune by mtime), L10 (short rows), L11
+  (theme-save guard), L12 (future schema restore).
+- Dropped: none. Every finding in the audit reproduced.
+- Carried forward, not fixed: EDNS0 advertisement (small but
+  unneeded while TC→TCP retry exists), live SMTP verification
+  against a real MX, live Windows GUI/RUN.bat, real README
+  screenshot.
+
+Honest limits
+- SMTP probes are blocked by many providers, so Unknown is
+  common and normal. A Valid result is acceptance at probe time,
+  not a delivery guarantee.
+- Not yet verified on a real Windows PC: live SMTP verification
+  against a real MX (including STARTTLS in the wild and port
+  587 behaviour), or the GUI on Windows. See
+  WINDOWS-ACCEPTANCE.md. No screenshot is shipped yet.
