@@ -21,6 +21,10 @@ probe_sender      MAIL FROM used by SMTP probes. Use an address
                   on a domain you own; the default
                   verify@example.com is rejected by stricter servers.
 dns_server        UDP DNS server for MX/TXT lookups (default 8.8.8.8).
+                  An IPv4 address, an IPv6 address or a hostname;
+                  anything else is refused when saving. EDNS0 is
+                  advertised (1232-byte UDP payload); a server that
+                  answers FORMERR / BADVERS is retried without it.
 dns_port          UDP/TCP DNS port (default 53).
 smtp_port         SMTP probe port (default 25). Try 587 with
                   STARTTLS if port 25 is blocked on your network.
@@ -37,8 +41,11 @@ dns_retries       Retries per DNS query (default 2).
 concurrency       Bulk worker threads, 1-10 (default 3).
 courtesy_delay    Wait between probes to the same domain, seconds
                   (default 1.0). Keep it on - hammering a mail
-                  server gets probes blocked.
-catch_all_probe   One random-address probe per domain (default on).
+                  server gets probes blocked. Stop / Pause during
+                  the wait runs no further probe, and closing
+                  mid-bulk keeps results the workers finished.
+catch_all_probe   One random-address probe per domain per app
+                  session (default on).
 check_spf_dmarc   Check SPF / DMARC TXT records (default on).
 skip_verified     Skip addresses already verified within
                   skip_verified_days when verifying a list

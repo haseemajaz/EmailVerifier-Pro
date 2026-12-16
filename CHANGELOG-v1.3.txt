@@ -1,0 +1,143 @@
+EmailVerifier Pro v1.3.0 — 16 December 2026
+============================================
+
+DNS honesty, engine / control honesty, and visual polish, by
+Tetra Technology. Single-file Python 3.9+ Tkinter desktop app,
+standard library only, companion to MailForge Pro. No email is
+ever sent. v1.2.0 data loads unchanged (schema v1).
+
+A — DNS honesty
+- A transient TXT failure is no longer cached for a whole bulk
+  run: a failed SPF/DMARC lookup (timeout / refused) is
+  retried on the next address instead of poisoning every later
+  result on that domain as "not checked". Only successful TXT
+  lookups are cached. The sequel to v1.2 M2/M3, which made
+  failure distinct and added the cache.
+- The DNS client is family-aware: an IPv6 DNS server
+  (e.g. 2001:4860:4860::8888) now gets an AF_INET6 socket, and
+  a hostname DNS server is resolved first. A valid IPv6 server
+  used to break all DNS with no warning. A nonsense DNS server
+  value is now refused in Settings and on load, with a clear
+  error, instead of silently breaking every lookup.
+- EDNS0 is now advertised: queries carry an OPT record for a
+  1232-byte UDP payload, so large TXT answers (long SPF/DMARC
+  records) arrive over UDP instead of forcing a TC->TCP retry
+  on every large answer. A server that answers FORMERR or
+  BADVERS to EDNS0 is retried once without it, and the TC->TCP
+  path is kept -- without that fallback EDNS0 would be a
+  regression risk, not an improvement.
+- A CNAME chain longer than 3 hops now reports Unknown
+  "dns_cname" instead of a false Invalid "no_mx": the chain
+  running out of hops is inconclusive, not proof the domain
+  has no MX.
+
+B — Engine / control honesty
+- Stop / Pause during the courtesy delay now runs no further
+  probe: the delay is an interruptible wait, checked for Stop
+  and Pause before any probe runs. Stopping at 0.6 s into a
+  2.0 s delay used to run one more probe anyway.
+- Closing mid-bulk no longer loses results the workers already
+  finished: the close handler waits a realistic probe budget
+  (SMTP timeout + DNS retries, capped at 30 s) and merges any
+  results the workers finished but the GUI thread never
+  marshalled, before saving. A queued callback can never
+  duplicate a merged result.
+- Single verifies now share one Verifier per app session, so
+  the catch-all probe really runs once per domain: two single
+  verifies on one domain used to send 4 SMTP probes (main +
+  catch-all x 2). The shared Verifier is rebuilt when the
+  settings change, and its cache is never persisted. The
+  README now states the scope honestly: once per domain per
+  app session.
+- Restore safety copies no longer collide within the same
+  second: the safety path is suffixed until unique, exactly
+  as backup() already does. Two restores in the same second
+  used to overwrite the first safety copy.
+- Blank lines in an import are now skipped, not counted as
+  invalid "(short row)" rows. Non-empty short rows are still
+  counted.
+- Non-dict list entries dropped on load now produce a warning
+  naming the count, mirroring the non-dict results warning.
+
+C — Visual and workflow
+- The Dashboard verdict bars are now verdict-coloured in both
+  themes (per-verdict Text tags): they used to render as
+  identical white blocks in Dark mode, encoding magnitude
+  only.
+- The Settings buttons (Save settings / Backup / Restore /
+  Toggle theme) are now pinned below the scrollable canvas,
+  so they are visible at 900x600 instead of being clipped
+  behind a scroll the user had to discover.
+- Open dialogs now re-theme when the theme is toggled: the
+  result-detail and view-addresses dialogs were themed once
+  at creation and stayed in the old palette afterwards. The
+  native menu bar stays light -- a Tk limitation, not chased.
+- STARTTLS is now also attempted after a HELO fallback: a
+  HELO reply advertising STARTTLS used to skip the upgrade
+  and send MAIL FROM in plain text.
+- A second Verify click while a probe runs now says
+  "Already checking -- press Cancel to stop." instead of
+  silently ignoring the click.
+
+D — Docs, repo surface and publish readiness
+- WINDOWS-ACCEPTANCE.md checklist renumbered: it had two
+  checks numbered 10 and 16 checks numbered to 15. It now
+  runs 1-16.
+- emailverifier_data.example.json now includes "dns_port": 53,
+  matching DEFAULT_SETTINGS.
+- README / SETTINGS wording corrected: catch-all scope (once
+  per domain per app session), disposable list "~90" (actual
+  count 89, was "~80"), EDNS0 and IPv6 DNS server documented.
+- Action SHA currency could not be checked in this cycle
+  (GitHub's unauthenticated API was rate-limited, as in v1.2),
+  so the pinned checkout v7 / setup-python v7 SHAs are
+  unchanged -- the same SHAs MailForge Pro uses.
+- README / README-FIRST-RUN / SETTINGS / START-HERE /
+  WINDOWS-ACCEPTANCE updated for the new behaviour (EDNS0,
+  IPv6 DNS, interruptible delay, close-time merge).
+- CHANGELOG-v1.3.txt added; APP_VERSION is 1.3.0.
+
+Tests and packaging
+- 195 unit tests (stdlib unittest, no network, DNS/SMTP fakes),
+  up from 176 -- every finding in the v1.3 audit that
+  reproduced has a regression test, including a TXT fake that
+  fails then succeeds, an IPv6 socket-family fake, EDNS0
+  FORMERR/BADVERS fakes, a 4-hop CNAME fake, and Stop/Pause
+  during the courtesy delay. GUI smoke test (dashboard bar
+  tags, dialog re-theme, pinned Settings buttons, close-time
+  merge), ruff bug-catching subsets, CI on 9 legs
+  (Ubuntu 3.9/3.12/3.13/3.14, Windows 3.9/3.12/3.13/3.14,
+  macOS 3.12), draft release on tag push via one deterministic
+  packaging script.
+
+Reproduction notes (audit findings, checked one by one)
+- Reproduced and fixed: M1 (TXT failure cached), M2 (IPv6 DNS
+  server), M3 (catch-all re-probed per single verify), M4
+  (Stop/Pause during delay), M5 (EDNS0), M6 (close wait shorter
+  than a probe), L1 (STARTTLS after HELO), L2 (restore safety
+  copy collision), L3 (blank import lines), L4 (acceptance
+  checklist numbering), L5 (stale example JSON), L6 (open
+  dialogs not re-themed), L7 (monochrome dashboard bars), L8
+  (Settings buttons clipped), L10 (CNAME chain >3 hops),
+  L11 (non-dict lists dropped silently), L12 (second Verify
+  click ignored).
+- Dropped: none. Every finding in the audit reproduced.
+- Left unverified, not fixed: L9 (csv_safe() formula trigger
+  after a non-breaking space) -- whether Excel treats NBSP as
+  a formula trigger could not be verified without Excel, so
+  the csv_safe() set was left alone rather than widened
+  speculatively. L13 (full results-table rebuild on refresh)
+  is a perf-only note for lists far larger than this app is
+  built for; not changed.
+- Carried forward, not fixed: live SMTP verification against
+  a real MX (including EDNS0 and STARTTLS in the wild), live
+  Windows GUI/RUN.bat, real README screenshot.
+
+Honest limits
+- SMTP probes are blocked by many providers, so Unknown is
+  common and normal. A Valid result is acceptance at probe time,
+  not a delivery guarantee.
+- Not yet verified on a real Windows PC: live SMTP verification
+  against a real MX (including STARTTLS in the wild and port
+  587 behaviour), or the GUI on Windows. See
+  WINDOWS-ACCEPTANCE.md. No screenshot is shipped yet.

@@ -39,6 +39,7 @@
     "check_spf_dmarc": true,
     "concurrency": 3,
     "courtesy_delay": 1.0,
+    "dns_port": 53,
     "dns_retries": 2,
     "dns_server": "8.8.8.8",
     "dns_timeout": 5,

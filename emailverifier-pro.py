@@ -105,7 +105,7 @@ APP_NAME = "EmailVerifier Pro"
 APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
                  "the Apache License, Version 2.0.")
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 SCHEMA_VERSION = 1
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "emailverifier_data.json")
@@ -240,7 +240,7 @@ DEFAULT_SETTINGS = {
 # were dead settings in v1.0 and are removed in v1.1, not wired.
 SETTING_SPECS = {
     "probe_sender": ("str", None),
-    "dns_server": ("str", None),
+    "dns_server": ("dns_server", None),
     "dns_port": ("int", (1, 65535)),
     "smtp_timeout": ("int", (1, 120)),
     "dns_timeout": ("int", (1, 120)),
@@ -257,6 +257,31 @@ SETTING_SPECS = {
 }
 
 
+def _is_valid_dns_server(value):
+    """A DNS server setting is an IPv4/IPv6 literal or a hostname
+    (M2). Anything else -- spaces, punctuation, an empty string --
+    is not a server and must be refused with a clear error,
+    instead of silently breaking every DNS lookup."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or len(text) > 253:
+        return False
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        pass
+    for label in text.split("."):
+        if not label or len(label) > 63:
+            return False
+        if label.startswith("-") or label.endswith("-"):
+            return False
+        if not all(ch.isalnum() or ch in "-_" for ch in label):
+            return False
+    return True
+
+
 def coerce_setting(key, value):
     '''Return (coerced_value, is_valid). Invalid values fall back
     to the default for that key.'''
@@ -269,6 +294,10 @@ def coerce_setting(key, value):
     if kind == "str":
         if isinstance(value, str):
             return value, True
+        return default, False
+    if kind == "dns_server":
+        if _is_valid_dns_server(value):
+            return value.strip(), True
         return default, False
     if kind == "theme":
         if isinstance(value, str) and value in THEMES:
@@ -539,6 +568,13 @@ def parse_import_detailed(text):
         rows = None
     if not rows:
         return [], summary
+    # Blank lines are not bad data (L3): the lines filter above
+    # already drops them for delimiter sniffing, so drop them
+    # here too instead of counting each as an invalid "(short
+    # row)". Only non-empty short rows are still counted.
+    rows = [row for row in rows if any(cell.strip() for cell in row)]
+    if not rows:
+        return [], summary
     header = [c.strip().lower() for c in rows[0]]
     col = None
     for i, name in enumerate(header):
@@ -617,18 +653,30 @@ DNS_TYPE_TXT = 16
 DNS_CLASS_IN = 1
 
 
-def build_dns_query(name, qtype, txid=None):
-    """Encode a DNS query packet. Returns (packet_bytes, txid)."""
+def build_dns_query(name, qtype, txid=None, edns=True):
+    """Encode a DNS query packet. Returns (packet_bytes, txid).
+
+    With EDNS0 (default, M5) the query carries an OPT record
+    advertising a 1232-byte UDP payload, so large TXT answers
+    (long SPF/DMARC records) arrive over UDP instead of forcing
+    a TC->TCP retry on every large answer. edns=False builds the
+    classic query -- the fallback when a server answers FORMERR
+    or BADVERS to EDNS0."""
     if txid is None:
         txid = random.randint(0, 65535)
     flags = 0x0100  # recursion desired
-    header = struct.pack(">HHHHHH", txid, flags, 1, 0, 0, 0)
+    arcount = 1 if edns else 0
+    header = struct.pack(">HHHHHH", txid, flags, 1, 0, 0, arcount)
     qname = b""
     for label in name.rstrip(".").split("."):
         encoded = label.encode("idna")
         qname += struct.pack("B", len(encoded)) + encoded
     qname += b"\x00"
     question = qname + struct.pack(">HH", qtype, DNS_CLASS_IN)
+    if edns:
+        # OPT record: root owner, type 41, class = UDP payload
+        # size 1232, TTL 0 (no DNSSEC OK), no options.
+        question += b"\x00" + struct.pack(">HHIH", 41, 1232, 0, 0)
     return header + question, txid
 
 
@@ -725,6 +773,24 @@ def parse_dns_response(data, qtype):
                 pos += ln
             results.append(("".join(parts),))
         offset = rdata_end
+    # Additional section: an OPT record carries the EDNS extended
+    # RCODE in the top byte of its TTL (RFC 6891). A non-zero
+    # extended RCODE is a refusal -- BADVERS (16) is the one that
+    # matters for EDNS0 fallback -- so it must raise like a header
+    # RCODE instead of reading as a successful empty answer.
+    for _ in range(_ar):
+        _name, offset = _read_dns_name(data, offset)
+        if offset + 10 > len(data):
+            break
+        rtype, _rclass, ttl, rdlen = struct.unpack(
+            ">HHIH", data[offset:offset + 10])
+        offset += 10
+        if rtype == 41:  # OPT
+            extended = (ttl >> 24) & 0xFF
+            if extended:
+                raise ValueError(
+                    f"DNS error rcode={(extended << 4) | rcode}")
+        offset += rdlen
     return results
 
 
@@ -758,11 +824,22 @@ def _cname_target(data):
     return None
 
 
+class DnsCnameExhausted(ValueError):
+    """A CNAME chain did not resolve within the hop limit.
+
+    Distinct from 'no records': a chain that runs out of hops
+    is inconclusive (Unknown), not proof the domain has no MX
+    (L10) -- a false Invalid would be the wrong verdict."""
+
+
 class DnsClient:
     """Minimal UDP DNS client with timeout + retries.
 
     `socket_factory` is injectable for tests: it must return an
     object with sendto/recv/settimeout/close like a UDP socket.
+    The socket family follows the configured server (M2): an
+    IPv6 DNS server gets an AF_INET6 socket, and a hostname is
+    resolved first -- a valid IPv6 server used to break all DNS.
     """
 
     def __init__(self, server="8.8.8.8", timeout=5, retries=2,
@@ -773,14 +850,38 @@ class DnsClient:
         self.port = port
         self.socket_factory = socket_factory or self._default_socket
         self.tcp_socket_factory = tcp_socket_factory or self._default_tcp_socket
+        self._server_addr = None  # (family, sockaddr), resolved lazily
 
-    @staticmethod
-    def _default_socket():
-        return socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    def _resolve_server(self):
+        """(family, sockaddr) for the configured DNS server.
 
-    @staticmethod
-    def _default_tcp_socket():
-        return socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        Resolved once and cached: an IP literal gives its own
+        family directly, a hostname is resolved with getaddrinfo.
+        An unresolvable server falls back to AF_INET with the raw
+        name, so the send fails honestly instead of crashing here.
+        """
+        if self._server_addr is None:
+            try:
+                infos = socket.getaddrinfo(self.server, self.port,
+                                           socket.AF_UNSPEC,
+                                           socket.SOCK_DGRAM)
+            except (socket.gaierror, OSError):
+                infos = []
+            if infos:
+                family = infos[0][0]
+                self._server_addr = (family, infos[0][4])
+            else:
+                self._server_addr = (socket.AF_INET,
+                                     (self.server, self.port))
+        return self._server_addr
+
+    def _default_socket(self):
+        family, _addr = self._resolve_server()
+        return socket.socket(family, socket.SOCK_DGRAM)
+
+    def _default_tcp_socket(self):
+        family, _addr = self._resolve_server()
+        return socket.socket(family, socket.SOCK_STREAM)
 
     def _recv_exact(self, sock, count):
         chunks = []
@@ -803,12 +904,15 @@ class DnsClient:
         """Like query_tcp, but also returns the first CNAME
         target in the answer, or None (M5). The reply's
         transaction id is checked against the query's (M9):
-        a TCP reply with the wrong txid is rejected, not read."""
-        packet, txid = build_dns_query(name, qtype)
+        a TCP reply with the wrong txid is rejected, not read.
+        TCP needs no EDNS0 (no 512-byte UDP limit), so the
+        classic query is sent here."""
+        packet, txid = build_dns_query(name, qtype, edns=False)
         sock = self.tcp_socket_factory()
         try:
             sock.settimeout(self.timeout)
-            sock.connect((self.server, self.port))
+            _family, addr = self._resolve_server()
+            sock.connect(addr)
             sock.sendall(struct.pack(">H", len(packet)) + packet)
             length = struct.unpack(">H", self._recv_exact(sock, 2))[0]
             data = self._recv_exact(sock, length)
@@ -821,21 +925,25 @@ class DnsClient:
             raise ValueError("DNS transaction id mismatch")
         return parse_dns_response(data, qtype), _cname_target(data)
 
-    def _query_once(self, name, qtype):
+    def _query_once(self, name, qtype, use_edns=True):
         """One UDP query sequence (with retries), returning
         (records, cname_target). A truncated (TC) UDP reply is
         retried over TCP instead of being read as a false empty
-        answer. Raises after retries are exhausted."""
+        answer. A server that answers FORMERR / BADVERS to the
+        EDNS0 query is retried once without EDNS0 (M5) -- without
+        that fallback EDNS0 would be a regression risk, not an
+        improvement. Raises after retries are exhausted."""
         last_error = None
         for _attempt in range(self.retries + 1):
             # A fresh packet -- and therefore a fresh txid -- on
             # every attempt (L5): re-sending the same txid makes
             # a spoofed reply marginally easier to land.
-            packet, txid = build_dns_query(name, qtype)
+            packet, txid = build_dns_query(name, qtype, edns=use_edns)
             sock = self.socket_factory()
             try:
                 sock.settimeout(self.timeout)
-                sock.sendto(packet, (self.server, self.port))
+                _family, addr = self._resolve_server()
+                sock.sendto(packet, addr)
                 data, _addr = sock.recvfrom(4096)
             except (socket.timeout, TimeoutError, OSError) as exc:
                 last_error = exc
@@ -857,6 +965,11 @@ class DnsClient:
                     except Exception as tcp_exc:
                         last_error = tcp_exc
                         continue
+                if use_edns and ("rcode=1" in str(exc)
+                                 or "rcode=16" in str(exc)):
+                    # FORMERR / BADVERS: this server refuses EDNS0.
+                    # Retry once, without it, instead of failing.
+                    return self._query_once(name, qtype, use_edns=False)
                 raise
         if last_error is not None:
             raise last_error
@@ -870,12 +983,20 @@ class DnsClient:
         being read as a false empty answer. A CNAME answer is
         followed (max 3 hops, M5): an MX exchange or A/AAAA
         fallback reached via CNAME is a referral, not an absence.
+        A chain that runs out of hops raises DnsCnameExhausted
+        (L10) -- inconclusive, never a false empty answer.
         """
         current = name
         for hop in range(4):
             records, cname = self._query_once(current, qtype)
-            if records or not cname or hop == 3:
+            if records:
                 return records
+            if not cname:
+                return []
+            if hop == 3:
+                raise DnsCnameExhausted(
+                    f"CNAME chain for {name} did not resolve within "
+                    "3 hops")
             current = cname
         return []
 
@@ -1072,6 +1193,48 @@ class SmtpProbe:
                 break
         return code, " ".join(lines)
 
+    def _maybe_starttls(self, sock, reader, host_label, result):
+        """STARTTLS upgrade + RFC 3207 post-TLS EHLO.
+
+        Returns (sock, reader, ok). ok is False only when the
+        post-TLS EHLO *and* HELO both failed -- the caller then
+        reports ehlo_failed. When the server does not answer 220
+        to STARTTLS, or the TLS wrap fails, the plain connection
+        is returned and the probe continues unencrypted, as
+        before: TLS is never claimed unless negotiated.
+        Called after either an EHLO or a HELO greeting (L1): a
+        HELO reply that advertises STARTTLS must upgrade too."""
+        self._send(sock, "STARTTLS")
+        tls_code, tls_text = self._read_reply(reader)
+        result["transcript"].append("S: " + tls_text)
+        if tls_code != 220:
+            return sock, reader, True
+        try:
+            context = self.ssl_context or ssl.create_default_context()
+            sock = context.wrap_socket(sock, server_hostname=self.host)
+            reader = sock.makefile("rb")
+            result["tls"] = True
+        except Exception as exc:
+            result["tls"] = False
+            result["transcript"].append(
+                f"STARTTLS failed ({exc}); continuing plain")
+            return sock, reader, True
+        # RFC 3207: the server discards the pre-TLS SMTP state,
+        # so EHLO must be re-issued on the TLS connection before
+        # MAIL FROM. A MAIL FROM sent without it is answered 503
+        # by most servers (H1) -- that is an EHLO failure, not a
+        # TLS failure.
+        self._send(sock, "EHLO " + host_label)
+        code, text = self._read_reply(reader)
+        result["transcript"].append("S: " + text)
+        if code is None or code >= 400:
+            self._send(sock, "HELO " + host_label)
+            code, text = self._read_reply(reader)
+            result["transcript"].append("S: " + text)
+            if code is None or code >= 400:
+                return sock, reader, False
+        return sock, reader, True
+
     def _send(self, sock, command):
         sock.sendall((command + "\r\n").encode("ascii", "replace"))
 
@@ -1103,41 +1266,15 @@ class SmtpProbe:
                 if code is None or code >= 400:
                     result["error"] = "ehlo_failed"
                     return result
-            elif self.use_starttls and "starttls" in text.lower():
-                # Optional STARTTLS upgrade, only when the server
-                # advertises it. A failed wrap falls back to plain
-                # and is recorded -- TLS is never claimed unless
-                # it was actually negotiated.
-                self._send(sock, "STARTTLS")
-                tls_code, tls_text = self._read_reply(reader)
-                result["transcript"].append("S: " + tls_text)
-                if tls_code == 220:
-                    try:
-                        context = self.ssl_context or ssl.create_default_context()
-                        sock = context.wrap_socket(sock, server_hostname=self.host)
-                        reader = sock.makefile("rb")
-                        result["tls"] = True
-                    except Exception as exc:
-                        result["tls"] = False
-                        result["transcript"].append(
-                            f"STARTTLS failed ({exc}); continuing plain")
-                    else:
-                        # RFC 3207: the server discards the pre-TLS
-                        # SMTP state, so EHLO must be re-issued on
-                        # the TLS connection before MAIL FROM. A
-                        # MAIL FROM sent without it is answered 503
-                        # by most servers (H1) -- that is an EHLO
-                        # failure, not a TLS failure.
-                        self._send(sock, "EHLO " + host_label)
-                        code, text = self._read_reply(reader)
-                        result["transcript"].append("S: " + text)
-                        if code is None or code >= 400:
-                            self._send(sock, "HELO " + host_label)
-                            code, text = self._read_reply(reader)
-                            result["transcript"].append("S: " + text)
-                            if code is None or code >= 400:
-                                result["error"] = "ehlo_failed"
-                                return result
+            # Optional STARTTLS upgrade, only when the server
+            # advertises it -- after an EHLO greeting or a HELO
+            # fallback greeting alike (L1).
+            if self.use_starttls and "starttls" in text.lower():
+                sock, reader, ok = self._maybe_starttls(
+                    sock, reader, host_label, result)
+                if not ok:
+                    result["error"] = "ehlo_failed"
+                    return result
             self._send(sock, f"MAIL FROM:<{probe_sender}>")
             code, text = self._read_reply(reader)
             result["transcript"].append("S: " + text)
@@ -1247,7 +1384,11 @@ class Verifier:
     def _txt_records(self, domain):
         """TXT records for a domain (or "_dmarc.<domain>"),
         cached per domain under a lock. Returns None when the
-        lookup itself failed -- never [] (M2/M3)."""
+        lookup itself failed -- never [] (M2/M3). A failure is
+        NOT cached (M1): caching None would make one transient
+        timeout at the start of a bulk run report every later
+        address on that domain as 'not checked', even after
+        DNS recovers. Only a successful lookup is cached."""
         with self._cache_lock:
             if domain in self._txt_cache:
                 return self._txt_cache[domain]
@@ -1256,8 +1397,9 @@ class Verifier:
             records = dns.get_txt(domain) if hasattr(dns, "get_txt") else []
         except Exception:
             records = None
-        with self._cache_lock:
-            self._txt_cache[domain] = records
+        if records is not None:
+            with self._cache_lock:
+                self._txt_cache[domain] = records
         return records
 
     def _mx_for(self, domain):
@@ -1348,6 +1490,10 @@ class Verifier:
                           f"Domain {domain_l} is a known disposable / throwaway-mail domain.")
         try:
             mx_hosts, null_mx, mx_fallback = self._mx_for(domain_l)
+        except DnsCnameExhausted:
+            return finish("Unknown", "dns_cname",
+                          f"CNAME chain for {domain_l} did not resolve "
+                          "within 3 hops -- inconclusive.")
         except (socket.timeout, TimeoutError):
             return finish("Unknown", "dns_timeout",
                           f"DNS lookup timed out for {domain_l} -- inconclusive.")
@@ -1612,7 +1758,26 @@ class BulkVerifier:
                         last = self._last_probe_by_domain.get(domain_key, 0.0)
                     wait = self.courtesy_delay - (time.monotonic() - last)
                     if wait > 0:
-                        time.sleep(wait)
+                        # Interruptible wait (M4): a bare time.sleep
+                        # let Stop / Pause during the delay run one
+                        # more probe. Slice the wait so Stop ends it
+                        # and Pause holds it; re-check both after
+                        # the delay, before any probe runs.
+                        end = time.monotonic() + wait
+                        while time.monotonic() < end:
+                            if self._stop.is_set():
+                                break
+                            if not self._pause.is_set():
+                                self._pause.wait(timeout=0.05)
+                                continue
+                            if self._stop.wait(
+                                    timeout=min(0.05, end - time.monotonic())):
+                                break
+                        if self._stop.is_set():
+                            break
+                        self._pause.wait()
+                        if self._stop.is_set():
+                            break
                 try:
                     result = self.verifier.verify(email)
                 except Exception as exc:  # a verifier bug must not kill the run
@@ -1725,8 +1890,13 @@ class Store:
         else:
             kept_lists = []
             seen_ids = set()
+            dropped_lists = 0
             for lst in data["lists"]:
                 if not isinstance(lst, dict):
+                    # Mirror the non-dict results warning (L11): a
+                    # silently dropped list is data loss the user
+                    # should hear about.
+                    dropped_lists += 1
                     continue
                 # "emails" must be a list (M7): a hand-edited or
                 # restored file with "emails": "abc" would
@@ -1757,6 +1927,8 @@ class Store:
                     "last_counts": lst.get("last_counts", {})
                     if isinstance(lst.get("last_counts"), dict) else {},
                 })
+            if dropped_lists:
+                warnings.append(f"{dropped_lists} non-dict list(s) dropped")
             data["lists"] = kept_lists
         if not isinstance(data.get("results"), list):
             data["results"] = []
@@ -1853,6 +2025,14 @@ class Store:
         validate_data_payload(raw)
         safety = self.data_file + ".safety-{}".format(datetime.now().strftime(
             "%Y%m%d-%H%M%S"))
+        # Suffix until unique, exactly as backup() does (L2): two
+        # restores in the same second used to return the same safety
+        # path, so the second overwrote the first safety copy.
+        counter = 2
+        while os.path.exists(safety):
+            safety = self.data_file + ".safety-{}-{}".format(
+                datetime.now().strftime("%Y%m%d-%H%M%S"), counter)
+            counter += 1
         if os.path.exists(self.data_file):
             shutil.copyfile(self.data_file, safety)
         shutil.copyfile(backup_path, self.data_file)
@@ -1895,6 +2075,20 @@ if tk is not None:
             # (M6). A plain flag is safe to read from any thread;
             # widget calls from workers are not.
             self._closed = False
+            # Single verifies share one Verifier for the app session
+            # (M3): a fresh Verifier per address re-probed catch-all
+            # (and re-queried MX/TXT) for every address on the same
+            # domain, so the README's "once per domain" was only
+            # true for bulk runs. Rebuilt when the settings change.
+            self._single_verifier = None
+            self._single_verifier_key = None
+            # Results already appended to the store, by id (M6):
+            # _on_bulk_result and the close-time merge both append,
+            # and a queued callback must never duplicate a result
+            # the merge already saved.
+            self._appended_result_ids = set()
+            # Open dialogs, so a theme toggle can re-theme them (L6).
+            self._open_dialogs = []
             self._tree_sort = {}
             self._tree_headings = {}
             self._lists_empty_label = None
@@ -1999,6 +2193,24 @@ if tk is not None:
                 if widget is not None:
                     widget.configure(bg=pal["surface"], fg=pal["text"],
                                      insertbackground=pal["text"])
+            # Re-theme open dialogs (L6): drop destroyed ones,
+            # re-colour the rest. The native menu bar stays light
+            # -- a Tk limitation, not chased.
+            alive = []
+            for dlg in getattr(self, "_open_dialogs", []):
+                try:
+                    exists = dlg.winfo_exists()
+                except Exception:
+                    exists = False
+                if not exists:
+                    continue
+                alive.append(dlg)
+                try:
+                    dlg.configure(bg=pal["bg"])
+                except Exception:
+                    pass
+                self._retheme_dialog_text(dlg, pal)
+            self._open_dialogs = alive
             self._refresh_dashboard_text()
 
         def _themed_text(self, parent, **kwargs):
@@ -2006,6 +2218,35 @@ if tk is not None:
             pal = THEMES[self._theme]
             return tk.Text(parent, bg=pal["surface"], fg=pal["text"],
                            insertbackground=pal["text"], **kwargs)
+
+        def _register_dialog(self, dlg):
+            """Track an open dialog so _apply_theme can re-theme it
+            (L6): dialogs were themed once at creation, so a theme
+            toggle afterwards left an open dialog in the old
+            palette. Native messageboxes are not tracked -- they
+            are not Tk widgets we can re-theme."""
+            self._open_dialogs.append(dlg)
+
+            def _forget(event, dialog=dlg):
+                if event.widget is dialog \
+                        and dialog in self._open_dialogs:
+                    self._open_dialogs.remove(dialog)
+
+            dlg.bind("<Destroy>", _forget, add="+")
+
+        def _retheme_dialog_text(self, widget, pal):
+            """Re-colour every tk.Text under a dialog (L6). ttk
+            widgets follow the style configuration automatically;
+            plain Text widgets keep the colours they were created
+            with unless re-configured here."""
+            for child in widget.winfo_children():
+                if isinstance(child, tk.Text):
+                    try:
+                        child.configure(bg=pal["surface"], fg=pal["text"],
+                                        insertbackground=pal["text"])
+                    except Exception:
+                        pass
+                self._retheme_dialog_text(child, pal)
 
         def _toggle_theme(self):
             self._theme = "Dark" if self._theme == "Light" else "Light"
@@ -2199,11 +2440,30 @@ if tk is not None:
                                  "(server unreachable, greylisted or blocking "
                                  "probes). Unknown is not a guess -- re-check "
                                  "later or treat the address as unproven.")
-            text = "\n".join(lines)
             widget = self.dash_stats_text
+            # Verdict-coloured bars (L7): each bar takes its
+            # verdict's colour in both themes, via Text tags --
+            # the bars used to render as identical white blocks
+            # in Dark mode, encoding magnitude only.
+            colours = VERDICT_COLOURS if self._theme == "Light" \
+                else VERDICT_COLOURS_DARK
+            for verdict, colour in colours.items():
+                widget.tag_configure(verdict, foreground=colour)
             widget.configure(state="normal")
             widget.delete("1.0", "end")
-            widget.insert("1.0", text)
+            for index, line in enumerate(lines):
+                if index:
+                    widget.insert("end", "\n")
+                bar = None
+                for verdict in VERDICTS:
+                    label = f"{verdict + ':':<11} {counts.get(verdict, 0)}"
+                    if line.startswith(label) and len(line) > len(label):
+                        bar = (line[len(label):], verdict)
+                        line = label
+                        break
+                widget.insert("end", line)
+                if bar:
+                    widget.insert("end", bar[0], bar[1])
             widget.configure(state="disabled")
             checklist = []
             checklist.append("First-run checklist:")
@@ -2252,6 +2512,11 @@ if tk is not None:
                 messagebox.showinfo("Verify", "Type an email address first.")
                 return
             if self._single_thread is not None and self._single_thread.is_alive():
+                # The Verify button is disabled while a probe runs,
+                # but Enter in the entry still reaches here (L12):
+                # say so instead of silently ignoring the click.
+                self.verify_result_label.config(
+                    text="Already checking — press Cancel to stop.")
                 return
             # Threaded: the window no longer freezes for the whole
             # probe (M3). Cancel abandons the result, it does not
@@ -2267,8 +2532,34 @@ if tk is not None:
             self._single_thread = thread
             thread.start()
 
+        def _get_single_verifier(self):
+            """The single-verify Verifier, shared across verifies in
+            this app session (M3). The cache key is the Verifier
+            class plus the current settings: a settings change (or
+            a patched Verifier class in tests) rebuilds it, so a
+            stale cache can never verify with old settings. The
+            cache is never persisted -- one app session only."""
+            key = (Verifier, tuple(sorted(
+                (k, repr(v)) for k, v in self.settings.items())))
+            if self._single_verifier is None \
+                    or self._single_verifier_key != key:
+                self._single_verifier = Verifier(settings=self.settings)
+                self._single_verifier_key = key
+            return self._single_verifier
+
+        def _append_result(self, item):
+            """Append one result to the store, exactly once (M6).
+            Returns True when appended, False when this exact
+            result object was already appended -- by _on_bulk_result
+            or by the close-time merge."""
+            if id(item) in self._appended_result_ids:
+                return False
+            self._appended_result_ids.add(id(item))
+            self.store.data["results"].append(item)
+            return True
+
         def _verify_single_worker(self, addr):
-            verifier = Verifier(settings=self.settings)
+            verifier = self._get_single_verifier()
             result = verifier.verify(addr)
             # DNS note from the result's own checks -- no second
             # round of DNS lookups just for display (M3). SPF/DMARC
@@ -2309,7 +2600,7 @@ if tk is not None:
             self.verify_cancel_btn.config(state="disabled")
             if self._single_cancelled:
                 return
-            self.store.data["results"].append(result)
+            self._append_result(result)
             try:
                 self.store.save()
             except OSError as exc:
@@ -2436,6 +2727,7 @@ if tk is not None:
             dlg = tk.Toplevel(self)
             dlg.title("List: {}".format(lst.get("name", "")))
             dlg.geometry("560x420")
+            self._register_dialog(dlg)
             stats = domain_stats([{"email": addr} for addr in emails])
             header = (f"{len(emails)} addresses"
                       f"{(' (TLD .' + tld.lstrip('.') + ')') if tld else ''}. "
@@ -2674,6 +2966,7 @@ if tk is not None:
             dlg = tk.Toplevel(self)
             dlg.title("Result: {}".format(item.get("email", "")))
             dlg.geometry("560x380")
+            self._register_dialog(dlg)
             text = self._themed_text(dlg, wrap="word")
             text.pack(fill="both", expand=True, padx=8, pady=8)
             lines = [
@@ -2729,6 +3022,7 @@ if tk is not None:
                                        "Delete all stored results?"):
                 return
             self.store.data["results"] = []
+            self._appended_result_ids = set()
             self.store.save()
             self.refresh_all()
 
@@ -2773,7 +3067,8 @@ if tk is not None:
                 return
             # Append-only: one row per result, no full rebuild (M9).
             idx = len(self.store.data["results"])
-            self.store.data["results"].append(result)
+            if not self._append_result(result):
+                return  # already appended by the close-time merge (M6)
             self._append_result_row(result, idx)
             if idx % 10 == 9:
                 self._refresh_dashboard_text()
@@ -2842,6 +3137,23 @@ if tk is not None:
         # -- Settings --------------------------------------------------------
         def _build_settings(self):
             frame = self.tab_settings
+            # The button row is pinned below the scrollable canvas
+            # (L8): inside the canvas it was clipped at 900x600 --
+            # only the top sliver of Save settings was visible at
+            # the window's bottom edge, behind a scroll the user
+            # had to discover. Packed first, side bottom, so the
+            # canvas takes only the remaining space.
+            btns = ttk.Frame(frame)
+            btns.pack(side="bottom", fill="x", padx=8, pady=6)
+            self._settings_save_btn = ttk.Button(
+                btns, text="Save settings", command=self._save_settings)
+            self._settings_save_btn.pack(side="left", padx=2)
+            ttk.Button(btns, text="Backup data",
+                       command=self._backup_data).pack(side="left", padx=2)
+            ttk.Button(btns, text="Restore data...",
+                       command=self._restore_data).pack(side="left", padx=2)
+            ttk.Button(btns, text="Toggle theme (Ctrl+T)",
+                       command=self._toggle_theme).pack(side="left", padx=2)
             # Scrollable: the settings list grew past the window
             # height in v1.1 (9 rows + 4 checkbuttons + theme +
             # buttons + info). A canvas keeps every row reachable
@@ -2923,16 +3235,6 @@ if tk is not None:
             ttk.Combobox(grid, textvariable=self._theme_var,
                          values=["Light", "Dark"], state="readonly",
                          width=12).grid(row=check_row + 4, column=1, sticky="w")
-            btns = ttk.Frame(inner)
-            btns.pack(fill="x", padx=8, pady=6)
-            ttk.Button(btns, text="Save settings",
-                       command=self._save_settings).pack(side="left", padx=2)
-            ttk.Button(btns, text="Backup data",
-                       command=self._backup_data).pack(side="left", padx=2)
-            ttk.Button(btns, text="Restore data...",
-                       command=self._restore_data).pack(side="left", padx=2)
-            ttk.Button(btns, text="Toggle theme (Ctrl+T)",
-                       command=self._toggle_theme).pack(side="left", padx=2)
             info = (f"Data file: {self.store.data_file}\nSchema v{SCHEMA_VERSION}. "
                     "Backups keep the newest 7 in "
                     "backups/. Data is stored locally only -- nothing is "
@@ -2988,6 +3290,15 @@ if tk is not None:
                         self.settings[key] = max(0.0, min(60.0, float(raw)))
                     except ValueError:
                         errors.append("courtesy_delay must be a number.")
+                elif key == "dns_server":
+                    # An IPv4/IPv6 literal or a hostname (M2): a
+                    # nonsense value used to be saved and then break
+                    # every DNS lookup with no warning.
+                    if _is_valid_dns_server(raw):
+                        self.settings[key] = raw
+                    else:
+                        errors.append("DNS server must be an IPv4/IPv6 "
+                                      "address or a hostname.")
                 elif key == "probe_sender":
                     ok, _code, _reason = validate_syntax(raw)
                     if not ok:
@@ -3069,6 +3380,52 @@ if tk is not None:
             self._refresh_lists()
             self._refresh_results()
 
+        def _finish_bulk_on_close(self):
+            """Stop the bulk run, wait a realistic probe budget for
+            the in-flight probe, then merge any results the workers
+            finished but the GUI thread never marshalled (M6).
+            Without the merge, closing mid-bulk silently lost the
+            in-flight result even though its probe had completed:
+            _on_bulk_result is marshalled with after(), and a
+            queued callback never runs once the window is gone.
+            Also callable without closing (tests), in which case
+            the window stays alive and queued callbacks are
+            discarded by the _append_result id guard."""
+            bulk = self.bulk
+            if bulk is None:
+                self._bulk_running = False
+                return
+            try:
+                self.bulk_status.config(
+                    text="Finishing the in-flight probe…")
+                self.update_idletasks()
+            except Exception:
+                pass
+            bulk.stop()
+            # A probe can legitimately take up to smtp_timeout plus
+            # the DNS retries; waiting only 2 s cut it off (M6).
+            # The wait returns as soon as the watcher finishes, so
+            # this is a budget, not a fixed delay.
+            def _int(key, default):
+                try:
+                    return int(self.settings.get(key, default))
+                except (TypeError, ValueError):
+                    return default
+
+            budget = (_int("smtp_timeout", 10)
+                      + _int("dns_timeout", 5)
+                      * (_int("dns_retries", 2) + 1) + 2)
+            budget = max(2.0, min(30.0, float(budget)))
+            bulk.wait(timeout=budget)
+            for result in bulk.results:
+                if self._append_result(result):
+                    idx = len(self.store.data["results"]) - 1
+                    try:
+                        self._append_result_row(result, idx)
+                    except Exception:
+                        pass
+            self._bulk_running = False
+
         def _on_close(self):
             # Mark closed FIRST so worker callbacks discard
             # their results instead of touching dead widgets
@@ -3084,10 +3441,7 @@ if tk is not None:
                     and self._single_thread.is_alive():
                 self._single_thread.join(timeout=2.0)
             if self._bulk_running and self.bulk is not None:
-                self.bulk.stop()
-                # Let in-flight results land before saving (I5):
-                # the watcher joins the workers, then on_done saves.
-                self.bulk.wait(timeout=2.0)
+                self._finish_bulk_on_close()
             try:
                 self.store.save()
             except OSError:

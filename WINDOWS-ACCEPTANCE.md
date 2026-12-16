@@ -1,7 +1,7 @@
-# Windows Acceptance Checklist — EmailVerifier Pro v1.2.0
+# Windows Acceptance Checklist — EmailVerifier Pro v1.3.0
 
 Run this once on a real Windows PC before trusting bulk results.
-It is not yet run for v1.2.0 — that is stated in the README.
+It is not yet run for v1.3.0 — that is stated in the README.
 
 ## Setup
 
@@ -39,19 +39,19 @@ It is not yet run for v1.2.0 — that is stated in the README.
    plain text).
 9. **Theme.** Ctrl+T twice: Dark then Light, window stays usable.
 10. **Close mid-probe.** Start a verify, close the window while it is still running. No error dialog and no traceback on the console; the data file is intact when the app is opened again.
-10. **Backup/restore.** Backup data, then restore the backup;
+11. **Backup/restore.** Backup data, then restore the backup;
     results are still there afterwards.
-11. **Restart.** Close and reopen: lists and results persist.
-12. **Single verify does not freeze.** Verify an address: the
+12. **Restart.** Close and reopen: lists and results persist.
+13. **Single verify does not freeze.** Verify an address: the
     window stays responsive while the probe runs, and Cancel
     returns control (the result is discarded).
-13. **Verdict colours and progress.** Verify a list: rows are
+14. **Verdict colours and progress.** Verify a list: rows are
     coloured by verdict, the progress bar fills, and Pause /
     Resume / Stop are only enabled while a bulk run is active.
-14. **Import summary.** Import a semicolon-delimited CSV with an
+15. **Import summary.** Import a semicolon-delimited CSV with an
     "E-mail Address" header: the right column is used and the
     summary reports any rows that did not look like addresses.
-15. **Port 25 blocked?** Only if your network blocks it: set
+16. **Port 25 blocked?** Only if your network blocks it: set
     SMTP port 587 + STARTTLS in Settings and verify one
     address again; the detail dialog must say TLS yes or no
     honestly, never claim TLS it did not negotiate.
