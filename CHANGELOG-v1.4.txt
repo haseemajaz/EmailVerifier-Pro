@@ -1,0 +1,84 @@
+EmailVerifier Pro v1.4.0 — 17 December 2026
+============================================
+
+Settings + close honesty and a DNS performance fix, by
+Tetra Technology. Single-file Python 3.9+ Tkinter desktop app,
+standard library only, companion to MailForge Pro. No email is
+ever sent. v1.3.0 data loads unchanged (schema v1).
+
+A — Settings + close honesty
+- A dotted-quad-shaped value that is not a valid IPv4 address
+  is now refused by the DNS server setting: 256.256.256.256,
+  8.8.8.888, 999.999.999.999 and 1.2.3.4.5 are all refused by
+  _is_valid_dns_server() and by coerce_setting(), in Settings
+  and on load, with the clear "must be an IPv4/IPv6 address or
+  a hostname" error. The v1.3 validator let exactly these
+  values through -- its hostname branch accepts any
+  alphanumeric label, so every label being numeric still
+  passed -- and a typo'd server then broke every DNS lookup
+  with no warning that the setting was the cause. A single
+  numeric label ("123") stays allowed, and valid IPv4, IPv6
+  and hostnames are unaffected.
+- Closing mid-single-verify no longer loses the finished
+  result: the single worker now stashes its finished result
+  before deciding what to do with it, and _on_close() merges
+  the stash before saving, reusing the _append_result id guard
+  -- the same shape v1.3 M6 built for bulk, which never
+  applied to single verifies. A user-cancelled probe is still
+  discarded, never merged back in, and close still returns
+  promptly (2 s join budget) when the probe never finishes.
+
+B — Perf + publish readiness
+- The DNS client is now cached per Verifier instead of rebuilt
+  on every lookup: _dns_client() returns the same DnsClient
+  object, so _resolve_server()'s cache survives across
+  lookups. A hostname DNS server is now resolved once per
+  Verifier (1 getaddrinfo call for 3 verifies) instead of once
+  per DNS lookup (9 on the v1.3 tree). Settings are fixed for
+  the life of a Verifier -- the shared single-verify Verifier
+  is rebuilt when they change -- so the cached client can
+  never go stale.
+- README / SETTINGS wording updated for the new behaviour
+  (dotted-quad refusal, hostname resolved once, close-time
+  single-verify merge); WINDOWS-ACCEPTANCE check 10 now says
+  a probe that finished while closing is saved in the results.
+- CHANGELOG-v1.4.txt added; APP_VERSION is 1.4.0.
+
+Tests and packaging
+- 200 unit tests (stdlib unittest, no network, DNS/SMTP fakes),
+  up from 195 -- every finding in the v1.4 audit that
+  reproduced has a regression test, including the dotted-quad
+  values at _is_valid_dns_server() and coerce_setting() level
+  and a getaddrinfo-counting fake for the cached DNS client.
+  GUI smoke test (close-time single-verify merge, close
+  returns promptly when a probe never finishes), ruff
+  bug-catching subsets, CI on 9 legs (Ubuntu 3.9/3.12/3.13/
+  3.14, Windows 3.9/3.12/3.13/3.14, macOS 3.12), draft
+  release on tag push via one deterministic packaging script.
+
+Reproduction notes (audit findings, checked one by one)
+- Reproduced and fixed: M1 (dotted-quad-shaped values pass
+  DNS server validation), M2 (closing mid-single-verify loses
+  the result), L1 (DNS client rebuilt on every lookup).
+- Dropped: none. Every finding in the audit reproduced.
+- Left unverified, not fixed: L9 (csv_safe() formula trigger
+  after a non-breaking space) -- whether Excel treats NBSP as
+  a formula trigger could not be verified without Excel, so
+  the csv_safe() set was left alone rather than widened
+  speculatively. L13 (full results-table rebuild on refresh)
+  is a perf-only note for lists far larger than this app is
+  built for; not changed. I1 (nonstandard BADVERS encoding)
+  and I2 (close budget bound) were recorded in the audit as
+  info only, not built.
+- Carried forward, not fixed: live SMTP verification against
+  a real MX (including EDNS0 and STARTTLS in the wild), live
+  Windows GUI/RUN.bat, real README screenshot.
+
+Honest limits
+- SMTP probes are blocked by many providers, so Unknown is
+  common and normal. A Valid result is acceptance at probe time,
+  not a delivery guarantee.
+- Not yet verified on a real Windows PC: live SMTP verification
+  against a real MX (including STARTTLS in the wild and port
+  587 behaviour), or the GUI on Windows. See
+  WINDOWS-ACCEPTANCE.md. No screenshot is shipped yet.

@@ -396,6 +396,14 @@ finally:
 _time.sleep(0.6)
 assert not _thread_errors, \
     f"worker thread raised after close: {_thread_errors}"
+# v1.4: closing mid-single-verify must not lose the finished
+# result (M2). The slow probe completes during the close join,
+# so only the close-time merge can have saved it -- the
+# _on_single_done callback was discarded on close.
+_reopened = ev.Store()
+assert any(r.get("email") == "sara@example.com"
+           for r in _reopened.data["results"]), \
+    "close mid-single-verify lost the finished result (M2)"
 # A bulk-done callback queued before close must also be safe.
 app._on_bulk_done({"total": 0, "done": 0, "duplicates": 0,
                    "stopped": True, "counts": {}})
@@ -404,5 +412,51 @@ try:
     app.destroy()
 except Exception:
     pass  # _on_close already destroyed the window (M6)
+
+# v1.4: close must still return promptly when the single probe
+# never finishes (M2) -- the join is a budget, not a wait for
+# the probe. A fresh window, since the first was destroyed.
+import time as _time3
+tmp2 = tempfile.mkdtemp()
+ev.DATA_FILE = os.path.join(tmp2, "emailverifier_data.json")
+
+
+class _NeverVerifier:
+    def __init__(self, settings=None):
+        pass
+
+    def verify(self, addr):
+        _time3.sleep(30)
+        return {"email": addr, "verdict": "Valid",
+                "reason_code": "smtp_250", "reason": "ok",
+                "smtp_code": 250, "mx_host": "mx.example.com",
+                "duration_ms": 30000, "checks": {"syntax": True},
+                "checked_at": "2026-12-15 20:00:00"}
+
+
+_real_verifier3 = ev.Verifier
+ev.Verifier = _NeverVerifier
+try:
+    app2 = ev.App()
+    app2.update_idletasks()
+    app2.verify_entry.delete(0, "end")
+    app2.verify_entry.insert(0, "never@example.com")
+    app2._verify_single()
+    _t0 = _time3.time()
+    app2._on_close()
+    _elapsed = _time3.time() - _t0
+    assert _elapsed < 10, \
+        f"close waited {_elapsed:.1f}s for a probe that never finishes"
+    _reopened2 = ev.Store()
+    assert not any(r.get("email") == "never@example.com"
+                   for r in _reopened2.data["results"]), \
+        "a probe that never finished must not leave a result behind"
+finally:
+    ev.Verifier = _real_verifier3
+    try:
+        app2.destroy()
+    except Exception:
+        pass
+
 print("GUI smoke OK: 5 tabs cycled, theme toggled, sort stable, "
       "trees populated, result detail opened, settings validated")

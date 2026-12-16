@@ -105,7 +105,7 @@ APP_NAME = "EmailVerifier Pro"
 APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
                  "the Apache License, Version 2.0.")
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 SCHEMA_VERSION = 1
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "emailverifier_data.json")
@@ -272,7 +272,16 @@ def _is_valid_dns_server(value):
         return True
     except ValueError:
         pass
-    for label in text.split("."):
+    labels = text.split(".")
+    if len(labels) >= 2 and all(label.isdigit() for label in labels):
+        # Looks like an IPv4 attempt -- a fat-fingered 8.8.8.8 --
+        # but ip_address() already rejected it above: refuse,
+        # instead of accepting it as a hostname and then breaking
+        # every DNS lookup with no warning (M1). A single numeric
+        # label ("123") stays allowed; a hostname such as
+        # dns.example.com is unaffected.
+        return False
+    for label in labels:
         if not label or len(label) > 63:
             return False
         if label.startswith("-") or label.endswith("-"):
@@ -1354,6 +1363,14 @@ class Verifier:
         # redundant TXT queries. Same lifetime as the other
         # caches -- one Verifier instance, never persisted.
         self._txt_cache = {}
+        # The DnsClient built from the settings, cached per
+        # Verifier (L1): rebuilding it on every lookup threw away
+        # _resolve_server()'s cache, so a hostname DNS server was
+        # re-resolved on every query. Settings are fixed for the
+        # life of a Verifier -- the shared single-verify Verifier
+        # is rebuilt when they change -- so the cached client can
+        # never go stale.
+        self._dns_client_cache = None
         # Both caches are shared by bulk workers: guard them (M7).
         self._cache_lock = threading.Lock()
 
@@ -1366,10 +1383,13 @@ class Verifier:
     def _dns_client(self):
         if self.dns is not None:
             return self.dns
-        return DnsClient(server=self.settings.get("dns_server", "8.8.8.8"),
-                         timeout=self.settings.get("dns_timeout", 5),
-                         retries=self.settings.get("dns_retries", 2),
-                         port=self._int_setting("dns_port", 53))
+        if self._dns_client_cache is None:
+            self._dns_client_cache = DnsClient(
+                server=self.settings.get("dns_server", "8.8.8.8"),
+                timeout=self.settings.get("dns_timeout", 5),
+                retries=self.settings.get("dns_retries", 2),
+                port=self._int_setting("dns_port", 53))
+        return self._dns_client_cache
 
     def _probe(self, host, email):
         if self.probe_factory is not None:
@@ -2069,6 +2089,12 @@ if tk is not None:
             self._bulk_skipped = 0
             self._single_thread = None
             self._single_cancelled = False
+            # A single probe's finished result, stashed by its
+            # worker so _on_close() can merge it (M2): a result
+            # whose _on_single_done callback was discarded on
+            # close would otherwise be lost even though its probe
+            # had completed, the same loss v1.3 M6 fixed for bulk.
+            self._single_pending_result = None
             # Set on close, before the window is destroyed: any
             # worker-thread callback that fires afterwards must
             # discard its result instead of touching dead widgets
@@ -2523,6 +2549,7 @@ if tk is not None:
             # kill the socket -- the probe finishes in the
             # background and its result is discarded.
             self._single_cancelled = False
+            self._single_pending_result = None
             self.verify_btn.config(state="disabled")
             self.verify_cancel_btn.config(state="normal")
             self.verify_result_label.config(text=f"Checking {addr} ...")
@@ -2579,10 +2606,21 @@ if tk is not None:
                     "A/AAAA fallback" if checks.get("mx_fallback") else "MX",
                     _yn(checks.get("spf")), _yn(checks.get("dmarc")),
                     "yes" if result.get("tls") else "no"))
-            # If the window was closed while the probe ran, the
-            # result is discarded here -- never marshalled onto
-            # a destroyed window (M6).
-            if self._single_cancelled or self._closed:
+            # Stash the finished result before deciding what to do
+            # with it (M2). The flags are read once, so a cancel
+            # or close landing in this instant cannot leave a
+            # cancelled result stashed and a finished result
+            # unmarshalled at the same time. If the window was
+            # closed while the probe ran, the result is stashed
+            # here and merged by _on_close() -- never marshalled
+            # onto a destroyed window (M6). A user-cancelled
+            # probe is never stashed: its result is discarded,
+            # as before.
+            cancelled = self._single_cancelled
+            closed = self._closed
+            if not cancelled:
+                self._single_pending_result = result
+            if cancelled or closed:
                 return
             self.after(0, self._on_single_done, result)
 
@@ -2601,6 +2639,9 @@ if tk is not None:
             if self._single_cancelled:
                 return
             self._append_result(result)
+            # The result is saved now: the close-time merge must
+            # not see a stale stash for it (M2).
+            self._single_pending_result = None
             try:
                 self.store.save()
             except OSError as exc:
@@ -2610,6 +2651,9 @@ if tk is not None:
 
         def _cancel_single_verify(self):
             self._single_cancelled = True
+            # A cancelled probe's result is discarded, so no
+            # stash from it may survive to be merged on close (M2).
+            self._single_pending_result = None
             self.verify_btn.config(state="normal")
             self.verify_cancel_btn.config(state="disabled")
             self.verify_result_label.config(
@@ -3436,10 +3480,22 @@ if tk is not None:
             # destroyed window, and a result landing after the
             # save would be lost.
             self._closed = True
-            self._single_cancelled = True
             if self._single_thread is not None \
                     and self._single_thread.is_alive():
                 self._single_thread.join(timeout=2.0)
+            # A single probe that finished during the join has its
+            # result stashed by the worker (M2): merge it before
+            # the save, reusing the _append_result id guard, so a
+            # result _on_single_done already appended is never
+            # duplicated. _single_cancelled is set only after the
+            # merge -- at this point it still means "the user
+            # cancelled", and a user-cancelled result must not be
+            # merged back in.
+            if self._single_pending_result is not None \
+                    and not self._single_cancelled:
+                self._append_result(self._single_pending_result)
+                self._single_pending_result = None
+            self._single_cancelled = True
             if self._bulk_running and self.bulk is not None:
                 self._finish_bulk_on_close()
             try:
