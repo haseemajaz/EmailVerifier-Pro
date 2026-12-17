@@ -1,7 +1,7 @@
-# Windows Acceptance Checklist — EmailVerifier Pro v1.4.0
+# Windows Acceptance Checklist — EmailVerifier Pro v1.5.0
 
 Run this once on a real Windows PC before trusting bulk results.
-It is not yet run for v1.4.0 — that is stated in the README.
+It is not yet run for v1.5.0 — that is stated in the README.
 
 ## Setup
 

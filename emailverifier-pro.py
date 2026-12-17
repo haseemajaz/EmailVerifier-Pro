@@ -105,7 +105,7 @@ APP_NAME = "EmailVerifier Pro"
 APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
                  "the Apache License, Version 2.0.")
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 SCHEMA_VERSION = 1
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "emailverifier_data.json")
@@ -1619,7 +1619,7 @@ def tld_of(email_or_domain):
 
 def filter_by_tld(emails, tld):
     """Return only addresses whose domain ends with the given TLD."""
-    wanted = tld.strip().lower().lstrip(".")
+    wanted = tld.strip().lower().strip(".")
     if not wanted:
         return list(emails)
     return [addr for addr in emails
@@ -2737,7 +2737,7 @@ if tk is not None:
             for item in tree.get_children(""):
                 tree.delete(item)
             needle = self.list_search_var.get().strip().lower()
-            tld = self.list_tld_var.get().strip().lower().lstrip(".") \
+            tld = self.list_tld_var.get().strip().lower().strip(".") \
                 if hasattr(self, "list_tld_var") else ""
             for lst in self.store.data.get("lists", []):
                 if needle and needle not in lst.get("name", "").lower():
@@ -2774,7 +2774,7 @@ if tk is not None:
             self._register_dialog(dlg)
             stats = domain_stats([{"email": addr} for addr in emails])
             header = (f"{len(emails)} addresses"
-                      f"{(' (TLD .' + tld.lstrip('.') + ')') if tld else ''}. "
+                      f"{(' (TLD .' + tld.strip('.') + ')') if tld else ''}. "
                       f"Top domains: {', '.join(f'{pair[0]} ({pair[1]})' for pair in stats[:5]) or 'none'}")
             ttk.Label(dlg, text=header, wraplength=520, justify="left").pack(
                 anchor="w", padx=8, pady=6)

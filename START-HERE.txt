@@ -1,4 +1,4 @@
-EmailVerifier Pro v1.4.0 by Tetra Technology
+EmailVerifier Pro v1.5.0 by Tetra Technology
 =========================================
 Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
 
@@ -8,11 +8,11 @@ handshake probe.
 
 WHAT IS INSIDE
 --------------
-emailverifier-pro.py    The app itself (v1.4.0)
+emailverifier-pro.py    The app itself (v1.5.0)
                         Python 3.9+, standard library only, no pip installs.
 RUN.bat                 Windows launcher - double-click this to start.
 README-FIRST-RUN.txt    First-run guide: Python, probe sender, first checks.
-CHANGELOG-v1.4.txt      What is in v1.4.0, and its honest limits.
+CHANGELOG-v1.5.txt      What is in v1.5.0, and its honest limits.
 README.md               Full documentation.
 SETTINGS.txt            Where your data lives, backup/restore.
 sample-emails.csv       Small sample list to test importing (fictional only).

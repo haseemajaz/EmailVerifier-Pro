@@ -1,0 +1,66 @@
+EmailVerifier Pro v1.5.0 — 18 December 2026
+============================================
+
+TLD filter normalisation, by Tetra Technology. Single-file Python
+3.9+ Tkinter desktop app, standard library only, companion to
+MailForge Pro. No email is ever sent. v1.4.0 data loads unchanged
+(schema v1).
+
+A — TLD filter normalisation
+- A trailing dot in the Lists TLD filter now filters like the
+  plain TLD: `com.`, `.com.`, `com..` and `COM.` all match the
+  same addresses as `com`. `filter_by_tld()` stripped leading
+  dots only, so a trailing-dot value could never equal the
+  dot-free label `tld_of()` returns, and the list silently
+  vanished from the Lists tab with no message. The fix strips
+  dots on both sides in `filter_by_tld()` and in the two GUI
+  call sites that pre-normalise the same way (`_refresh_lists()`
+  and the address-view header in `_view_list_addresses()`), so
+  the header reads "(TLD .com)" for any of those forms. A blank
+  filter still returns everything, and the leading-dot form
+  (`.com`) and case-insensitive matching keep working as before.
+- README wording updated for the new behaviour (TLD filter
+  ignores leading and trailing dots); WINDOWS-ACCEPTANCE,
+  README-FIRST-RUN and START-HERE version lines moved to 1.5.0.
+- CHANGELOG-v1.5.txt added; APP_VERSION is 1.5.0.
+
+Tests and packaging
+- 205 unit tests (stdlib unittest, no network, DNS/SMTP fakes),
+  up from 200 -- the one finding in the v1.5 audit has a
+  regression test (`com.`, `.com.`, `com..`, `COM.` all filter
+  like `com`; blank input still returns everything). GUI smoke
+  test, ruff bug-catching subsets, CI on 9 legs (Ubuntu
+  3.9/3.12/3.13/3.14, Windows 3.9/3.12/3.13/3.14, macOS 3.12),
+  draft release on tag push via one deterministic packaging
+  script.
+
+Reproduction notes (audit findings, checked one by one)
+- Reproduced and fixed: L1 (trailing dot in the Lists TLD
+  filter matches nothing).
+- Dropped: none. Every finding in the audit reproduced.
+- Left unverified, not fixed: L9 (csv_safe() formula trigger
+  after a non-breaking space) -- whether Excel treats NBSP as
+  a formula trigger could not be verified without Excel, so
+  the csv_safe() set was left alone rather than widened
+  speculatively. L13 (full results-table rebuild on refresh)
+  is a perf-only note for lists far larger than this app is
+  built for; not changed. v1.4 I1 (nonstandard BADVERS
+  encoding) and I2 (close budget bound) were recorded in the
+  audit as info only, not built. v1.5 I1 (update()-driven GUI
+  probes cannot test worker-to-GUI after() marshalling -- a
+  harness limitation, not an app defect) and I2 (Results table
+  wider than the minimum 860x540 window -- cosmetic, horizontal
+  scrollbar present) were recorded in the audit as info only,
+  not built.
+- Carried forward, not fixed: live SMTP verification against
+  a real MX (including EDNS0 and STARTTLS in the wild), live
+  Windows GUI/RUN.bat, real README screenshot.
+
+Honest limits
+- SMTP probes are blocked by many providers, so Unknown is
+  common and normal. A Valid result is acceptance at probe time,
+  not a delivery guarantee.
+- Not yet verified on a real Windows PC: live SMTP verification
+  against a real MX (including STARTTLS in the wild and port
+  587 behaviour), or the GUI on Windows. See
+  WINDOWS-ACCEPTANCE.md. No screenshot is shipped yet.

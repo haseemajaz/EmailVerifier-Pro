@@ -1,4 +1,4 @@
-EmailVerifier Pro v1.4.0 by Tetra Technology - First Run
+EmailVerifier Pro v1.5.0 by Tetra Technology - First Run
 Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
 ========================================================================
 
