@@ -886,7 +886,7 @@ class TestThemes(unittest.TestCase):
             self.assertIn(verdict, ev.VERDICT_COLOURS)
 
     def test_version_and_schema(self):
-        self.assertEqual(ev.APP_VERSION, "1.5.0")
+        self.assertEqual(ev.APP_VERSION, "1.6.0")
         self.assertEqual(ev.SCHEMA_VERSION, 1)
         self.assertEqual(ev.APP_OWNER, "Tetra Technology")
 

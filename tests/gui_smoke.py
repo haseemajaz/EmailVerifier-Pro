@@ -355,6 +355,43 @@ try:
 finally:
     ev.Verifier = _real_verifier2
 
+# v1.6: a trailing-dot address stored in a list must filter like
+# the plain address (L1). Seeded raw -- as an old or hand-edited
+# file would hold it, bypassing new_list() normalisation -- so
+# this tests the filter path itself, not just the import path.
+app.store.data["lists"] = [{
+    "id": "work16", "name": "Work",
+    "emails": ["a@example.com", "b@example.com", "sara@example.com."],
+    "created": "", "duplicates_removed": 0, "last_verified": "",
+    "last_counts": {}}]
+app.nb.select(2)
+app.update()
+app.list_tld_var.set("com")
+app.update()
+_work_rows = app.list_tree.get_children("")
+assert _work_rows, "Work list vanished under a 'com' filter"
+assert app.list_tree.set(_work_rows[0], "count") == "3", \
+    "trailing-dot address hidden by the 'com' filter (L1)"
+app.list_tld_var.set("")
+app.update()
+
+# v1.6: an out-of-range numeric setting must be reported, and the
+# entry must show what was actually saved (L2).
+app._setting_vars["smtp_timeout"].set("9999")
+app._setting_vars["courtesy_delay"].set("999")
+app._save_settings()
+assert app.settings["smtp_timeout"] == 120
+assert app.settings["courtesy_delay"] == 60.0
+assert app._setting_vars["smtp_timeout"].get() == "120", \
+    "entry still shows the un-clamped value after save (L2)"
+assert app._setting_vars["courtesy_delay"].get() == "60.0", \
+    "entry still shows the un-clamped value after save (L2)"
+app._setting_vars["smtp_timeout"].set("10")
+app._setting_vars["courtesy_delay"].set("1.0")
+app._save_settings()
+assert app.settings["smtp_timeout"] == 10
+assert app.settings["courtesy_delay"] == 1.0
+
 # v1.2: closing mid-probe must not raise and must not append
 # after the save (M6). A slow fake verifier keeps the single
 # thread in flight while the window closes.

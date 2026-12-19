@@ -1,0 +1,94 @@
+EmailVerifier Pro v1.6.0 — 20 December 2026
+============================================
+
+Trailing-dot address normalisation and clamped-settings honesty,
+by Tetra Technology. Single-file Python 3.9+ Tkinter desktop app,
+standard library only, companion to MailForge Pro. No email is
+ever sent. v1.5.0 data loads unchanged (schema v1).
+
+A — Trailing-dot address normalisation
+- A trailing-dot address stored in a list is now the same
+  address as the plain form: `a@example.com.` normalises to
+  `a@example.com` on import and in bulk construction, so the two
+  forms dedupe to one address instead of sitting as two, and
+  Top domains no longer splits them into separate rows. v1.5
+  fixed the filter input only -- `com.` filtered like `com` --
+  but nothing normalised the addresses themselves, so a Work
+  list of 3 showed only 2 under a "com" filter. The fix strips
+  the single valid trailing dot at one normalisation point
+  (`normalise_email()`, used by `dedupe_emails()`; the same
+  one-dot rule in `tld_of()` and `domain_stats()` covers
+  addresses from older or hand-edited files), so the filter
+  finds them too. A double dot (`example.com..`) is left alone
+  and stays distinct/invalid, not silently repaired. No verdict
+  is affected -- the verify path already stripped the dot and
+  stored the address without it.
+- README Lists bullet wording kept honest (trailing dots are
+  ignored in the filter and in stored addresses).
+
+B — Clamped-settings honesty + publish readiness
+- An out-of-range numeric setting is no longer clamped
+  silently. `coerce_setting()` now reports whether it clamped,
+  so loading a file with `smtp_timeout: 9999` adds
+  "smtp_timeout (9999 → 120)" to the load warning, and saving
+  in Settings writes the clamped value back into the entry --
+  the box reads 120 after saving, and the dialog says the value
+  was clamped. Before, the entry still showed 9999 after
+  "Settings saved." while 120 was stored. Settings now reuse
+  `coerce_setting()` for their bounds instead of clamping
+  inline, so the two paths cannot drift apart. A value that
+  cannot be read as a number is still refused with an error.
+- SETTINGS.txt documents the clamping behaviour and the ranges
+  honestly; WINDOWS-ACCEPTANCE.md gains check 17 for the new
+  behaviour.
+- CHANGELOG-v1.6.txt added; APP_VERSION is 1.6.0.
+
+Tests and packaging
+- 219 unit tests (stdlib unittest, no network, DNS/SMTP fakes),
+  up from 205 -- both findings in the v1.6 audit have
+  regression tests, including the trailing-dot forms at
+  `tld_of()` / `dedupe_emails()` / `domain_stats()` /
+  `normalise_email()` level (double dot stays distinct) and
+  the clamped / in-range / invalid cases of `coerce_setting()`
+  plus the load warning naming the clamped key. GUI smoke test
+  (Lists filter shows the trailing-dot address; Settings entry
+  reads the clamped value after save), ruff bug-catching
+  subsets, CI on 9 legs (Ubuntu 3.9/3.12/3.13/3.14, Windows
+  3.9/3.12/3.13/3.14, macOS 3.12), draft release on tag push
+  via one deterministic packaging script.
+
+Reproduction notes (audit findings, checked one by one)
+- Reproduced and fixed: L1 (trailing-dot address stored in a
+  list is not normalised), L2 (out-of-range numeric setting
+  clamped silently).
+- Dropped: none. Every finding in the audit reproduced.
+- Left unverified, not fixed: L9 (csv_safe() formula trigger
+  after a non-breaking space) -- whether Excel treats NBSP as
+  a formula trigger could not be verified without Excel, so
+  the csv_safe() set was left alone rather than widened
+  speculatively. L13 (full results-table rebuild on refresh)
+  is a perf-only note for lists far larger than this app is
+  built for; not changed. v1.4 I1 (nonstandard BADVERS
+  encoding) and I2 (close budget bound) were recorded in the
+  audit as info only, not built. v1.5 I1 (update()-driven GUI
+  probes cannot test worker-to-GUI after() marshalling -- a
+  harness limitation, not an app defect) and I2 (Results table
+  wider than the minimum 860x540 window -- cosmetic, horizontal
+  scrollbar present) were recorded in the audit as info only,
+  not built. v1.6 I1 (`Verifier._int_setting()` does not clamp,
+  but no user path can reach it with an out-of-range value),
+  I2 (no rename-list feature exists) and I3 (window geometry
+  is not persisted) were recorded in the audit as info only,
+  not built.
+- Carried forward, not fixed: live SMTP verification against
+  a real MX (including EDNS0 and STARTTLS in the wild), live
+  Windows GUI/RUN.bat, real README screenshot.
+
+Honest limits
+- SMTP probes are blocked by many providers, so Unknown is
+  common and normal. A Valid result is acceptance at probe time,
+  not a delivery guarantee.
+- Not yet verified on a real Windows PC: live SMTP verification
+  against a real MX (including STARTTLS in the wild and port
+  587 behaviour), or the GUI on Windows. See
+  WINDOWS-ACCEPTANCE.md. No screenshot is shipped yet.

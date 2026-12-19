@@ -105,7 +105,7 @@ APP_NAME = "EmailVerifier Pro"
 APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
                  "the Apache License, Version 2.0.")
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 SCHEMA_VERSION = 1
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "emailverifier_data.json")
@@ -292,45 +292,51 @@ def _is_valid_dns_server(value):
 
 
 def coerce_setting(key, value):
-    '''Return (coerced_value, is_valid). Invalid values fall back
-    to the default for that key.'''
+    '''Return (coerced_value, is_valid, was_clamped). Invalid
+    values fall back to the default for that key. A numeric value
+    outside its range is clamped into range and reported as
+    clamped (v1.6 L2) -- it is still usable, but the user must be
+    told the stored value is not the one they typed, instead of
+    the change happening silently.'''
     default = DEFAULT_SETTINGS[key]
     kind, bounds = SETTING_SPECS[key]
     if kind == "bool":
         if isinstance(value, bool):
-            return value, True
-        return default, False
+            return value, True, False
+        return default, False, False
     if kind == "str":
         if isinstance(value, str):
-            return value, True
-        return default, False
+            return value, True, False
+        return default, False, False
     if kind == "dns_server":
         if _is_valid_dns_server(value):
-            return value.strip(), True
-        return default, False
+            return value.strip(), True, False
+        return default, False, False
     if kind == "theme":
         if isinstance(value, str) and value in THEMES:
-            return value, True
-        return default, False
+            return value, True, False
+        return default, False, False
     if kind == "int":
         if isinstance(value, bool):
-            return default, False
+            return default, False, False
         try:
             number = int(value)
         except (TypeError, ValueError):
-            return default, False
+            return default, False, False
         low, high = bounds
-        return max(low, min(high, number)), True
+        coerced = max(low, min(high, number))
+        return coerced, True, coerced != number
     if kind == "float":
         if isinstance(value, bool):
-            return default, False
+            return default, False, False
         try:
             number = float(value)
         except (TypeError, ValueError):
-            return default, False
+            return default, False, False
         low, high = bounds
-        return max(low, min(high, number)), True
-    return default, False
+        coerced = max(low, min(high, number))
+        return coerced, True, coerced != number
+    return default, False, False
 
 
 def validate_data_payload(raw):
@@ -472,12 +478,28 @@ def is_role_account(email):
     return local.strip().lower() in ROLE_LOCALS
 
 
+def _strip_single_trailing_dot(domain):
+    """Remove one trailing dot from a domain -- the root dot of a
+    fully-qualified domain name (sara@example.com.). A second dot
+    is left in place, so "example.com.." stays distinct and
+    invalid instead of being silently repaired (v1.2 M1). This is
+    the one normalisation point for the trailing dot: every other
+    helper that strips it calls this, it is never re-implemented
+    ad hoc."""
+    if domain.endswith("."):
+        return domain[:-1]
+    return domain
+
+
 def normalise_email(email):
-    """Lower-case the domain, keep the local part as typed."""
+    """Lower-case the domain, keep the local part as typed, and
+    drop the single valid trailing FQDN dot (v1.6 L1): a stored
+    "a@example.com." is the same address as "a@example.com". A
+    double dot is left alone -- it stays distinct/invalid."""
     local, domain = split_email(email)
     if local is None:
         return email.strip() if isinstance(email, str) else email
-    return local + "@" + domain.lower()
+    return local + "@" + _strip_single_trailing_dot(domain.lower())
 
 
 def dedupe_emails(emails):
@@ -494,12 +516,18 @@ def dedupe_emails(emails):
         addr = item.strip()
         if not addr:
             continue
-        key = addr.lower()
+        # Normalise once here (v1.6 L1): the dedupe key and the
+        # stored address are the same normalised form, so
+        # "a@example.com." dedupes against "a@example.com" and
+        # is stored without the dot. A double dot is left alone
+        # by normalise_email, so it stays a distinct address.
+        normalised = normalise_email(addr)
+        key = normalised.lower()
         if key in seen:
             dupes += 1
             continue
         seen.add(key)
-        unique.append(addr)
+        unique.append(normalised)
     return unique, dupes
 
 
@@ -1603,15 +1631,22 @@ def domain_stats(results):
         email = item.get("email", "")
         _local, domain = split_email(email)
         if domain:
-            counts[domain.lower()] = counts.get(domain.lower(), 0) + 1
+            # One trailing dot is the same domain (v1.6 L1).
+            domain = _strip_single_trailing_dot(domain.lower())
+            counts[domain] = counts.get(domain, 0) + 1
     return sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
 
 
 def tld_of(email_or_domain):
-    """Return the TLD (last label) of an address or domain, or ''."""
+    """Return the TLD (last label) of an address or domain, or ''.
+
+    A single trailing dot is the valid FQDN root dot (v1.6 L1),
+    so "a@example.com." has TLD "com"; a double dot leaves a
+    trailing dot behind and still yields ''."""
     domain = email_or_domain.strip().lower()
     if "@" in domain:
         domain = domain.rsplit("@", 1)[1]
+    domain = _strip_single_trailing_dot(domain)
     if "." not in domain:
         return ""
     return domain.rsplit(".", 1)[1]
@@ -1896,14 +1931,21 @@ class Store:
         data.update({k: v for k, v in raw.items() if k in data})
         settings = dict(DEFAULT_SETTINGS)
         warnings = []
+        clamped = []
         if isinstance(raw.get("settings"), dict):
             for key, value in raw["settings"].items():
                 if key not in DEFAULT_SETTINGS:
                     continue
-                coerced, valid = coerce_setting(key, value)
+                coerced, valid, was_clamped = coerce_setting(key, value)
                 settings[key] = coerced
                 if not valid:
                     warnings.append(key)
+                elif was_clamped:
+                    # The stored value was changed, not just
+                    # rejected (v1.6 L2): say so, naming the key
+                    # and both values, like the invalid-value
+                    # warning below.
+                    clamped.append(f"{key} ({value} → {coerced})")
         data["settings"] = settings
         if not isinstance(data.get("lists"), list):
             data["lists"] = []
@@ -1960,6 +2002,10 @@ class Store:
             data["results"] = kept
         if warnings:
             note = "Some stored values were invalid and were reset to defaults: " + ", ".join(warnings) + "."
+            self.load_warning = (self.load_warning + " " + note).strip()
+        if clamped:
+            note = ("Some stored values were out of range and were clamped: "
+                    + ", ".join(clamped) + ".")
             self.load_warning = (self.load_warning + " " + note).strip()
         self.data = data
 
@@ -3309,31 +3355,27 @@ if tk is not None:
 
         def _save_settings(self):
             errors = []
+            clamped = []
             for key, var in self._setting_vars.items():
                 raw = var.get().strip()
                 if key in ("smtp_timeout", "dns_timeout", "dns_retries", "concurrency",
-                           "smtp_port", "dns_port", "skip_verified_days"):
-                    try:
-                        value = int(raw)
-                    except ValueError:
-                        errors.append(f"{key} must be a whole number.")
+                           "smtp_port", "dns_port", "skip_verified_days",
+                           "courtesy_delay"):
+                    # One source of truth for the bounds (v1.6 L2):
+                    # coerce_setting() clamps and reports it, so the
+                    # entry can show what was actually saved instead
+                    # of the un-clamped value the user typed.
+                    value, valid, was_clamped = coerce_setting(key, raw)
+                    if not valid:
+                        if key == "courtesy_delay":
+                            errors.append("courtesy_delay must be a number.")
+                        else:
+                            errors.append(f"{key} must be a whole number.")
                         continue
-                    if key == "concurrency":
-                        value = max(1, min(10, value))
-                    elif key in ("smtp_timeout", "dns_timeout"):
-                        value = max(1, min(120, value))
-                    elif key in ("smtp_port", "dns_port"):
-                        value = max(1, min(65535, value))
-                    elif key == "skip_verified_days":
-                        value = max(1, min(365, value))
-                    else:
-                        value = max(0, min(5, value))
                     self.settings[key] = value
-                elif key == "courtesy_delay":
-                    try:
-                        self.settings[key] = max(0.0, min(60.0, float(raw)))
-                    except ValueError:
-                        errors.append("courtesy_delay must be a number.")
+                    if was_clamped:
+                        clamped.append(f"{key} ({raw} → {value})")
+                        var.set(str(value))
                 elif key == "dns_server":
                     # An IPv4/IPv6 literal or a hostname (M2): a
                     # nonsense value used to be saved and then break
@@ -3365,7 +3407,16 @@ if tk is not None:
                 errors.append(f"Could not save: {exc}")
             self._apply_theme()
             if errors:
-                messagebox.showwarning("Settings", "\n".join(errors))
+                message = "\n".join(errors)
+                if clamped:
+                    message += ("\n\nClamped to range and saved as shown: "
+                                + ", ".join(clamped) + ".")
+                messagebox.showwarning("Settings", message)
+            elif clamped:
+                messagebox.showinfo(
+                    "Settings",
+                    "Settings saved. Clamped to range: "
+                    + ", ".join(clamped) + ".")
             else:
                 messagebox.showinfo("Settings", "Settings saved.")
 

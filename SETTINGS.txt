@@ -58,6 +58,20 @@ skip_verified     Skip addresses already verified within
 skip_verified_days  Window for skip-already-verified, days (default 30).
 theme             Light or Dark.
 
+OUT-OF-RANGE NUMBERS ARE CLAMPED, AND THE APP SAYS SO
+----------------------------------------------------
+A number outside its range is clamped into range when it is
+saved or loaded -- for example smtp_timeout 9999 becomes 120
+(range 1-120). The app reports the change instead of doing it
+silently: loading a file with a clamped value adds it to the
+load warning, and saving in Settings writes the clamped value
+back into the entry, so the box shows what was actually
+saved. A value that cannot be read as a number is refused
+with an error instead. Ranges: smtp_timeout / dns_timeout
+1-120, dns_retries 0-5, concurrency 1-10, courtesy_delay
+0.0-60.0, dns_port / smtp_port 1-65535, skip_verified_days
+1-365.
+
 BACKUP / RESTORE
 ----------------
 Dashboard or Settings > Backup data: saves a timestamped copy.

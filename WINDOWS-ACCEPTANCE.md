@@ -1,7 +1,7 @@
-# Windows Acceptance Checklist — EmailVerifier Pro v1.5.0
+# Windows Acceptance Checklist — EmailVerifier Pro v1.6.0
 
 Run this once on a real Windows PC before trusting bulk results.
-It is not yet run for v1.5.0 — that is stated in the README.
+It is not yet run for v1.6.0 — that is stated in the README.
 
 ## Setup
 
@@ -55,6 +55,12 @@ It is not yet run for v1.5.0 — that is stated in the README.
     SMTP port 587 + STARTTLS in Settings and verify one
     address again; the detail dialog must say TLS yes or no
     honestly, never claim TLS it did not negotiate.
+17. **Trailing-dot address and clamped settings.** Import a
+    list holding `a@example.com.` (with the dot): it must
+    appear once, not twice, and a "com" TLD filter must show
+    it. In Settings, type 9999 for SMTP timeout and save:
+    the entry must then read 120, and the dialog must say
+    the value was clamped.
 
 ## Sign-off
 

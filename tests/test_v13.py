@@ -241,13 +241,13 @@ class TestIpv6DnsServer(unittest.TestCase):
         self.assertEqual(seen[0][0], "2001:4860:4860::8888")
 
     def test_dns_server_setting_validation(self):
-        value, valid = ev.coerce_setting("dns_server",
+        value, valid, _clamped = ev.coerce_setting("dns_server",
                                          "2001:4860:4860::8888")
         self.assertTrue(valid, "a valid IPv6 DNS server must be accepted")
         self.assertEqual(value, "2001:4860:4860::8888")
-        _value, valid = ev.coerce_setting("dns_server", "not a host!!")
+        _value, valid, _clamped = ev.coerce_setting("dns_server", "not a host!!")
         self.assertFalse(valid, "a nonsense DNS server must be rejected")
-        value, valid = ev.coerce_setting("dns_server", "dns.example.com")
+        value, valid, _clamped = ev.coerce_setting("dns_server", "dns.example.com")
         self.assertTrue(valid, "a hostname DNS server must be accepted")
 
 

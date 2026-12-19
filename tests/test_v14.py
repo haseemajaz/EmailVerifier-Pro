@@ -127,7 +127,7 @@ class TestDottedQuadValidation(unittest.TestCase):
                 self.assertFalse(
                     ev._is_valid_dns_server(value),
                     f"{value!r} looks like an IPv4 attempt but is not one")
-                _coerced, valid = ev.coerce_setting("dns_server", value)
+                _coerced, valid, _clamped = ev.coerce_setting("dns_server", value)
                 self.assertFalse(
                     valid,
                     f"coerce_setting must refuse {value!r} instead of "
@@ -140,7 +140,7 @@ class TestDottedQuadValidation(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertTrue(ev._is_valid_dns_server(value),
                                 f"{value!r} must still be accepted")
-                coerced, valid = ev.coerce_setting("dns_server", value)
+                coerced, valid, _clamped = ev.coerce_setting("dns_server", value)
                 self.assertTrue(valid)
                 self.assertEqual(coerced, value)
 
