@@ -2,7 +2,7 @@
 
 **A desktop email verifier that checks syntax, DNS and the mail server's own answer — and never sends an email.**
 
-EmailVerifier Pro v1.6.0 by **Tetra Technology** is a single-file Python desktop app (Tkinter, standard library only — no pip installs). Import a list, and it verifies each address with a syntax check, an MX/DNS lookup, and a polite SMTP handshake probe (HELO, MAIL FROM, RCPT TO, QUIT). No message is ever composed or sent.
+EmailVerifier Pro v1.8.0 by **Tetra Technology** is a single-file Python desktop app (Tkinter, standard library only — no pip installs). Import a list, and it verifies each address with a syntax check, an MX/DNS lookup, and a polite SMTP handshake probe (HELO, MAIL FROM, RCPT TO, QUIT). No message is ever composed or sent.
 
 > **Copyright © 2026 Tetra Technology.** Licensed under the [Apache License 2.0](LICENSE) — free to use, copy, modify, and distribute under its terms.
 
@@ -44,12 +44,12 @@ Verify only lists you own or have consent to contact, and respect provider terms
 
 ## Status and honest limits
 
-- **Version 1.6.0** (20 Dec 2026) — see [CHANGELOG-v1.6.txt](CHANGELOG-v1.6.txt); earlier history in [CHANGELOG-v1.5.txt](CHANGELOG-v1.5.txt), [CHANGELOG-v1.4.txt](CHANGELOG-v1.4.txt), [CHANGELOG-v1.3.txt](CHANGELOG-v1.3.txt), [CHANGELOG-v1.2.txt](CHANGELOG-v1.2.txt), [CHANGELOG-v1.1.txt](CHANGELOG-v1.1.txt) and [CHANGELOG-v1.0.txt](CHANGELOG-v1.0.txt). 219 unit tests plus ruff (bug-catching subsets) and GUI smoke tests run in CI on 9 legs: Ubuntu 3.9/3.12/3.13/3.14, Windows 3.9/3.12/3.13/3.14, macOS 3.12. Data schema v1. Single file, stdlib only. Release zips are built by one deterministic script, `tools/package_release.py` (same script the tag workflow runs).
+- **Version 1.8.0** (23 Dec 2026) — see [CHANGELOG-v1.8.txt](CHANGELOG-v1.8.txt); earlier history in [CHANGELOG-v1.6.txt](CHANGELOG-v1.6.txt), [CHANGELOG-v1.5.txt](CHANGELOG-v1.5.txt), [CHANGELOG-v1.4.txt](CHANGELOG-v1.4.txt), [CHANGELOG-v1.3.txt](CHANGELOG-v1.3.txt), [CHANGELOG-v1.2.txt](CHANGELOG-v1.2.txt), [CHANGELOG-v1.1.txt](CHANGELOG-v1.1.txt) and [CHANGELOG-v1.0.txt](CHANGELOG-v1.0.txt). 234 unit tests plus ruff (bug-catching subsets) and GUI smoke tests run in CI on 9 legs: Ubuntu 3.9/3.12/3.13/3.14, Windows 3.9/3.12/3.13/3.14, macOS 3.12. Data schema v1. Single file, stdlib only. Release zips are built by one deterministic script, `tools/package_release.py` (same script the tag workflow runs).
 - **SMTP probes are blocked by many providers, so Unknown is common and normal.** Gmail, Outlook and many others accept, greylist, or refuse probes depending on sender reputation, IP, and rate. An Unknown result means "not proven", not "bad". A Valid result means the server accepted the address at probe time — it is not a guarantee the mailbox is monitored, or that a later message will be delivered.
 - **Catch-all detection costs one extra probe per domain per app session** (only when the main probe is accepted, and only once per domain) and can be turned off in Settings; with it off, accept-all domains may read as Valid. When the catch-all probe itself is greylisted, the result is Risky, not Valid.
 - **The disposable list is a heuristic**, not a blocklist: throwaway services appear and disappear constantly, and a domain can leave the list.
 - **Not yet verified on a real Windows PC in this build: a live SMTP verification against a real MX, or the GUI on Windows.** Run the one-page checklist in [WINDOWS-ACCEPTANCE.md](WINDOWS-ACCEPTANCE.md) — verify one known-good and one known-bad address, check the verdicts match, and confirm the app starts from `RUN.bat` — before trusting bulk results.
-- **Screenshot:** no screenshot is shipped with v1.6.0 — none has been captured on Windows yet, and a faked one would be worse than none. One will be added from a real Windows run.
+- **Screenshot:** no screenshot is shipped with v1.8.0 — none has been captured on Windows yet, and a faked one would be worse than none. One will be added from a real Windows run.
 
 ## Licence
 

@@ -72,6 +72,18 @@ with an error instead. Ranges: smtp_timeout / dns_timeout
 0.0-60.0, dns_port / smtp_port 1-65535, skip_verified_days
 1-365.
 
+A whole-number setting given as a fraction is truncated to
+the whole number and reported the same way -- smtp_timeout
+10.9 becomes 10, and the load warning says it was truncated
+(10.9 -> 10). A value of 10.0 is already 10, so it is not
+reported. A non-finite number (Infinity, -Infinity, or a
+value so large it parses to infinity, such as 1e400) is not
+a usable setting at all: on load it is refused, reset to
+the default, and named in the load warning, and the app
+still starts. Restoring a backup that carries such a value
+is refused with an error, and your current data is left
+untouched.
+
 BACKUP / RESTORE
 ----------------
 Dashboard or Settings > Backup data: saves a timestamped copy.

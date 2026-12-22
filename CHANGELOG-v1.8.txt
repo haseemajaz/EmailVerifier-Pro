@@ -1,0 +1,124 @@
+EmailVerifier Pro v1.8.0 — 23 December 2026
+============================================
+
+Non-finite settings must not crash the app, float truncation
+is reported, and dot-only domains leave Top domains alone,
+by Tetra Technology. Single-file Python 3.9+ Tkinter desktop
+app, standard library only, companion to MailForge Pro. No
+email is ever sent. v1.6.0/v1.7 data loads unchanged (schema
+v1); v1.7 was a study that returned converged with nothing to
+ship, so v1.8.0 is the next release after v1.6.0.
+
+A — Non-finite settings must not crash the app
+- A hand-edited data file carrying a non-finite number in a
+  whole-number setting (Infinity, -Infinity, or 1e400, which
+  parses to infinity -- all legal JSON) used to crash the app
+  at startup: coerce_setting() called int(value) catching only
+  (TypeError, ValueError), and int(float('inf')) raises
+  OverflowError, uncaught anywhere on the load path, so the
+  window never opened and the user had to hand-edit the file
+  to recover. The int branch now catches OverflowError and
+  treats the value as invalid -- default + a named warning,
+  like NaN already was -- and the float branch catches it too
+  (a huge integer such as 10**400 raises OverflowError from
+  float()). Verifier._int_setting() is hardened the same way.
+  A float Infinity still clamps to the top of its range with
+  a warning, as before.
+- Restoring a backup with such a value used to be worse: it
+  overwrote the good data file BEFORE calling load(), so the
+  good file was destroyed and then the restore raised. The
+  backup's settings are now validated before anything is
+  overwritten -- a backup with an invalid setting is refused
+  with an error naming the keys, and the current data is left
+  untouched. Clamped values are usable and still restore.
+  This matches the existing refusal pattern for corrupt,
+  wrong-shape and future-schema backups.
+- WINDOWS-ACCEPTANCE.md gains check 18 for the new behaviour.
+
+B — Honesty + display polish + publish readiness
+- A float value for a whole-number setting is no longer
+  truncated silently. smtp_timeout 10.9 becomes 10 and the
+  load warning now says it was truncated (10.9 -> 10); the
+  string "10.9" was already refused with a named warning, so
+  the number and the string no longer disagree. A value of
+  10.0 is already 10 and is not reported.
+- domain_stats() no longer emits phantom Top-domains rows
+  for dot-only domains: verifying a@. used to put a ("", 1)
+  row on the dashboard, and a@.. a (".", 1) row. Empty and
+  dot-only domains are skipped after the one-dot strip, so
+  the dashboard and the Lists address view never show "" or
+  "." rows. Normal domains are unaffected, and the single
+  verify of a@. still correctly stores an Invalid
+  syntax_domain_empty result.
+- SETTINGS.txt documents the truncation and non-finite
+  behaviour honestly; CHANGELOG-v1.8.txt added; APP_VERSION
+  is 1.8.0.
+
+Tests and packaging
+- 234 unit tests (stdlib unittest, no network, DNS/SMTP fakes),
+  up from 219 -- all three findings in the v1.8 audit have
+  regression tests, including Infinity / 1e400 / -Infinity in
+  every int setting, the huge-int float case, the restore
+  refusal leaving the good file intact, float truncation
+  (10.9 reported, 10.0 silent, "10.9" still refused), and
+  dot-only domains in domain_stats(). GUI smoke test gains a
+  bad-data startup check: the app opens with defaults and a
+  warning naming the setting instead of exiting. Ruff
+  bug-catching subsets, CI on 9 legs (Ubuntu 3.9/3.12/3.13/3.14,
+  Windows 3.9/3.12/3.13/3.14, macOS 3.12), draft release on
+  tag push via one deterministic packaging script.
+
+Reproduction notes (audit findings, checked one by one)
+- Reproduced and fixed: M1 (non-finite number in an int
+  setting crashes the app at startup, and restore destroys
+  the good file first), L1 (float value for an int setting
+  silently truncated), L2 (domain_stats() phantom rows for
+  dot-only domains).
+- Dropped: none. Every finding in the audit reproduced.
+- Left unverified, not fixed: L9 (csv_safe() formula trigger
+  after a non-breaking space) -- whether Excel treats NBSP as
+  a formula trigger could not be verified without Excel, so
+  the csv_safe() set was left alone rather than widened
+  speculatively. L13 (full results-table rebuild on refresh)
+  is a perf-only note for lists far larger than this app is
+  built for; not changed. v1.4 I1 (nonstandard BADVERS
+  encoding) and I2 (close budget bound) were recorded in the
+  audit as info only, not built. v1.5 I1 (update()-driven GUI
+  probes cannot test worker-to-GUI after() marshalling -- a
+  harness limitation, not an app defect) and I2 (Results table
+  wider than the minimum 860x540 window -- cosmetic, horizontal
+  scrollbar present) were recorded in the audit as info only,
+  not built. v1.6 I1 (Verifier._int_setting() does not clamp,
+  but no user path can reach it with an out-of-range value),
+  I2 (no rename-list feature exists) and I3 (window geometry
+  is not persisted) were recorded in the audit as info only,
+  not built. v1.7 I1 (one-dot strip turns double-dot into
+  single-dot form, still distinct/invalid everywhere that
+  matters), I2 (no per-row result delete, only Clear results),
+  I3 (trailing-dot DNS hostname refused with a clear error),
+  I4 (two lists may share a name -- ids differ, name is
+  display-only), I5 (unknown settings key dropped silently)
+  and I6 (same-domain bulk serialisation is the M7 design)
+  were recorded in the audit as info only, not built. v1.8
+  I1 (parse_import_detailed() does not strip a BOM itself,
+  but its only caller reads files with utf-8-sig), I2
+  (Verifier._int_setting() OverflowError -- hardened in this
+  release as a belt-and-braces fix, though no user path can
+  reach it with an uncoerced value), I3 (NaN in settings is
+  handled honestly, if oddly worded), I4 (BOM-prefixed header
+  not recognised by name, though the fallback still skips it),
+  I5 (L9/L13 and v1.4-v1.7 info items carried over) and I6
+  (live SMTP / live Windows remain aan-only unlocks) were
+  recorded in the audit as info only, not built except I2.
+- Carried forward, not fixed: live SMTP verification against
+  a real MX (including EDNS0 and STARTTLS in the wild), live
+  Windows GUI/RUN.bat, real README screenshot.
+
+Honest limits
+- SMTP probes are blocked by many providers, so Unknown is
+  common and normal. A Valid result is acceptance at probe time,
+  not a delivery guarantee.
+- Not yet verified on a real Windows PC: live SMTP verification
+  against a real MX (including STARTTLS in the wild and port
+  587 behaviour), or the GUI on Windows. See
+  WINDOWS-ACCEPTANCE.md. No screenshot is shipped yet.

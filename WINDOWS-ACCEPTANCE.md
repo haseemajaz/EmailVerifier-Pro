@@ -1,7 +1,7 @@
-# Windows Acceptance Checklist — EmailVerifier Pro v1.6.0
+# Windows Acceptance Checklist — EmailVerifier Pro v1.8.0
 
 Run this once on a real Windows PC before trusting bulk results.
-It is not yet run for v1.6.0 — that is stated in the README.
+It is not yet run for v1.8.0 — that is stated in the README.
 
 ## Setup
 
@@ -61,6 +61,14 @@ It is not yet run for v1.6.0 — that is stated in the README.
     it. In Settings, type 9999 for SMTP timeout and save:
     the entry must then read 120, and the dialog must say
     the value was clamped.
+18. **Hand-edited data file with a non-finite number.** Close
+    the app, open `emailverifier_data.json` in a text editor,
+    and change one setting to `Infinity` (for example
+    `"smtp_timeout": Infinity`). Start the app again: the
+    window must open, SMTP timeout must be back to its
+    default (10), and a warning must name the setting.
+    Restoring a backup with such a value must be refused
+    with an error, and your current data must be untouched.
 
 ## Sign-off
 

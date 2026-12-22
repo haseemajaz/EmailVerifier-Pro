@@ -105,7 +105,7 @@ APP_NAME = "EmailVerifier Pro"
 APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
                  "the Apache License, Version 2.0.")
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.8.0"
 SCHEMA_VERSION = 1
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "emailverifier_data.json")
@@ -297,7 +297,14 @@ def coerce_setting(key, value):
     outside its range is clamped into range and reported as
     clamped (v1.6 L2) -- it is still usable, but the user must be
     told the stored value is not the one they typed, instead of
-    the change happening silently.'''
+    the change happening silently. A non-integral float for an
+    int setting is truncated by the conversion (10.9 -> 10) and
+    reported the same way (v1.8 L1); 10.0 is already 10, so it
+    is not reported. A non-finite number (Infinity, -Infinity,
+    1e400 -- all legal JSON) is invalid, not a crash (v1.8 M1):
+    int(inf) raises OverflowError, which int() and float() can
+    both raise on huge values, so it is caught alongside
+    TypeError/ValueError.'''
     default = DEFAULT_SETTINGS[key]
     kind, bounds = SETTING_SPECS[key]
     if kind == "bool":
@@ -321,17 +328,18 @@ def coerce_setting(key, value):
             return default, False, False
         try:
             number = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default, False, False
         low, high = bounds
         coerced = max(low, min(high, number))
-        return coerced, True, coerced != number
+        truncated = isinstance(value, float) and value != number
+        return coerced, True, coerced != number or truncated
     if kind == "float":
         if isinstance(value, bool):
             return default, False, False
         try:
             number = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default, False, False
         low, high = bounds
         coerced = max(low, min(high, number))
@@ -1403,9 +1411,13 @@ class Verifier:
         self._cache_lock = threading.Lock()
 
     def _int_setting(self, key, default):
+        # Same narrow-except hole as coerce_setting() had (v1.8
+        # M1 / I2): int(inf) raises OverflowError, not ValueError.
+        # No user path can reach this with an uncoerced value once
+        # load() coerces, but fall back instead of raising anyway.
         try:
             return int(self.settings.get(key, default))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default
 
     def _dns_client(self):
@@ -1633,6 +1645,12 @@ def domain_stats(results):
         if domain:
             # One trailing dot is the same domain (v1.6 L1).
             domain = _strip_single_trailing_dot(domain.lower())
+            if not domain.strip("."):
+                # A dot-only domain ("a@." / "a@..") is not a
+                # domain at all (v1.8 L2): counting it would put
+                # a phantom "" or "." row in Top domains, on the
+                # dashboard and in the Lists address view.
+                continue
             counts[domain] = counts.get(domain, 0) + 1
     return sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
 
@@ -1932,6 +1950,7 @@ class Store:
         settings = dict(DEFAULT_SETTINGS)
         warnings = []
         clamped = []
+        truncated = []
         if isinstance(raw.get("settings"), dict):
             for key, value in raw["settings"].items():
                 if key not in DEFAULT_SETTINGS:
@@ -1944,8 +1963,16 @@ class Store:
                     # The stored value was changed, not just
                     # rejected (v1.6 L2): say so, naming the key
                     # and both values, like the invalid-value
-                    # warning below.
-                    clamped.append(f"{key} ({value} → {coerced})")
+                    # warning below. A non-integral float was
+                    # truncated, not clamped out of range (v1.8
+                    # L1): it gets its own note, so the warning
+                    # does not claim 10.9 was "out of range".
+                    # (A non-finite float never reaches here:
+                    # coerce_setting() already refused it above.)
+                    if isinstance(value, float) and value != int(value):
+                        truncated.append(f"{key} ({value} → {coerced})")
+                    else:
+                        clamped.append(f"{key} ({value} → {coerced})")
         data["settings"] = settings
         if not isinstance(data.get("lists"), list):
             data["lists"] = []
@@ -2006,6 +2033,11 @@ class Store:
         if clamped:
             note = ("Some stored values were out of range and were clamped: "
                     + ", ".join(clamped) + ".")
+            self.load_warning = (self.load_warning + " " + note).strip()
+        if truncated:
+            note = ("Some stored values had fractional parts and were "
+                    "truncated to whole numbers: "
+                    + ", ".join(truncated) + ".")
             self.load_warning = (self.load_warning + " " + note).strip()
         self.data = data
 
@@ -2083,12 +2115,25 @@ class Store:
     def restore(self, backup_path):
         """Restore from a backup file, keeping a safety copy first.
 
-        The backup is validated (JSON + data shape) BEFORE the
-        current data file is overwritten, so a corrupt backup
-        can never wipe good data and report success (M11)."""
+        The backup is validated (JSON + data shape + settings)
+        BEFORE the current data file is overwritten, so a corrupt
+        backup can never wipe good data and report success (M11).
+        Settings are validated too (v1.8 M1): a backup carrying
+        a non-finite number used to pass the shape check, then
+        raise OverflowError from load() only after the good file
+        had already been overwritten. Clamped values are usable
+        and still restore; only values load() would refuse --
+        invalid ones, named in the error -- refuse the restore."""
         with open(backup_path, encoding="utf-8") as fh:
             raw = json.load(fh)
         validate_data_payload(raw)
+        if isinstance(raw.get("settings"), dict):
+            invalid = [key for key, value in raw["settings"].items()
+                       if key in DEFAULT_SETTINGS
+                       and not coerce_setting(key, value)[1]]
+            if invalid:
+                raise ValueError(
+                    "backup has invalid settings: " + ", ".join(invalid))
         safety = self.data_file + ".safety-{}".format(datetime.now().strftime(
             "%Y%m%d-%H%M%S"))
         # Suffix until unique, exactly as backup() does (L2): two

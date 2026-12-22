@@ -497,3 +497,38 @@ finally:
 
 print("GUI smoke OK: 5 tabs cycled, theme toggled, sort stable, "
       "trees populated, result detail opened, settings validated")
+
+# v1.8 M1 -- the app must START with a hand-edited data file
+# carrying a non-finite number, with defaults + a named warning,
+# instead of exiting on an uncaught OverflowError before the
+# window ever opens. The startup warning dialog is modal, so
+# record it instead of showing it.
+try:
+    app.destroy()
+except Exception:
+    pass
+with open(ev.DATA_FILE, "w", encoding="utf-8") as _fh:
+    _fh.write('{"schema_version": 1, '
+              '"settings": {"smtp_timeout": Infinity}, '
+              '"lists": [], "results": []}')
+_warnings = []
+_real_showwarning = ev.messagebox.showwarning
+ev.messagebox.showwarning = lambda title, msg: _warnings.append((title, msg))
+try:
+    app3 = ev.App()
+    app3.update_idletasks()
+    app3.update()
+    assert app3.settings["smtp_timeout"] == 10, \
+        "a non-finite smtp_timeout must fall back to the default"
+    assert "smtp_timeout" in app3.store.load_warning, \
+        "the load warning must name the bad setting"
+    assert _warnings and "smtp_timeout" in _warnings[0][1], \
+        "the startup warning dialog must name the bad setting"
+finally:
+    ev.messagebox.showwarning = _real_showwarning
+    try:
+        app3.destroy()
+    except Exception:
+        pass
+
+print("GUI smoke OK: bad-data startup opens with defaults + warning")
