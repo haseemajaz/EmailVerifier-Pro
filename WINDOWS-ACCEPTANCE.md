@@ -1,7 +1,7 @@
-# Windows Acceptance Checklist — EmailVerifier Pro v1.8.0
+# Windows Acceptance Checklist — EmailVerifier Pro v1.9.0
 
 Run this once on a real Windows PC before trusting bulk results.
-It is not yet run for v1.8.0 — that is stated in the README.
+It is not yet run for v1.9.0 — that is stated in the README.
 
 ## Setup
 
@@ -67,8 +67,13 @@ It is not yet run for v1.8.0 — that is stated in the README.
     `"smtp_timeout": Infinity`). Start the app again: the
     window must open, SMTP timeout must be back to its
     default (10), and a warning must name the setting.
-    Restoring a backup with such a value must be refused
-    with an error, and your current data must be untouched.
+    Repeat with the decimal setting (`"courtesy_delay":
+    Infinity`): the window must open, courtesy delay must
+    read 60.0 (the top of its 0.0-60.0 range, clamped, not
+    the default), and a warning must name the setting.
+    Restoring a backup with such a value in either setting
+    must be refused with an error, and your current data
+    must be untouched.
 
 ## Sign-off
 

@@ -79,6 +79,7 @@ import csv
 import io
 import ipaddress
 import json
+import math
 import os
 import random
 import re
@@ -105,7 +106,7 @@ APP_NAME = "EmailVerifier Pro"
 APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
                  "the Apache License, Version 2.0.")
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 SCHEMA_VERSION = 1
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "emailverifier_data.json")
@@ -345,6 +346,31 @@ def coerce_setting(key, value):
         coerced = max(low, min(high, number))
         return coerced, True, coerced != number
     return default, False, False
+
+
+def _setting_change_kind(key, value, coerced):
+    """Classify how coerce_setting() changed a stored setting value.
+
+    Returns "clamped" when the range bound did the changing,
+    "truncated" when only the int conversion of a non-integral
+    float changed it, or None when the value was unchanged.
+    A non-finite float is clamped, never truncated (v1.9 M1):
+    int(inf) raises OverflowError and int(nan) raises
+    ValueError, so the finiteness check comes before any int()
+    call -- and a non-finite float has no fractional part to
+    truncate anyway, it was clamped to a range bound. A value
+    that was both truncated and clamped (9999.5 -> 120) is a
+    clamp: the stored value is the range bound, so calling it
+    "truncated to whole numbers" would be wrong (v1.9 L1).
+    """
+    kind = SETTING_SPECS[key][0]
+    if kind == "int" and isinstance(value, float) \
+            and math.isfinite(value) and value != int(value):
+        # The int conversion truncated it; but when the range
+        # clamp also applied, the stored value is the range
+        # bound and the change is a clamp.
+        return "clamped" if coerced != int(value) else "truncated"
+    return "clamped" if coerced != value else None
 
 
 def validate_data_payload(raw):
@@ -1963,13 +1989,22 @@ class Store:
                     # The stored value was changed, not just
                     # rejected (v1.6 L2): say so, naming the key
                     # and both values, like the invalid-value
-                    # warning below. A non-integral float was
-                    # truncated, not clamped out of range (v1.8
-                    # L1): it gets its own note, so the warning
-                    # does not claim 10.9 was "out of range".
-                    # (A non-finite float never reaches here:
-                    # coerce_setting() already refused it above.)
-                    if isinstance(value, float) and value != int(value):
+                    # warning below -- and say *what* changed it
+                    # (v1.9 L1). A range clamp and a truncation
+                    # are different changes: _setting_change_kind()
+                    # puts a value in "truncated" only when the
+                    # int conversion changed it and no range
+                    # clamp applied, so a value whose stored form
+                    # is the range bound (61.5 -> 60.0,
+                    # 9999.5 -> 120) is reported as a clamp,
+                    # never as "truncated to whole numbers".
+                    # (A non-finite float never crashes here:
+                    # the helper checks finiteness before any
+                    # int() call -- int(inf) raises OverflowError
+                    # and int(nan) raises ValueError (v1.9 M1) --
+                    # and coerce_setting() already clamped it.)
+                    if _setting_change_kind(key, value, coerced) \
+                            == "truncated":
                         truncated.append(f"{key} ({value} → {coerced})")
                     else:
                         clamped.append(f"{key} ({value} → {coerced})")
@@ -2123,14 +2158,27 @@ class Store:
         raise OverflowError from load() only after the good file
         had already been overwritten. Clamped values are usable
         and still restore; only values load() would refuse --
-        invalid ones, named in the error -- refuse the restore."""
+        invalid ones, named in the error -- refuse the restore.
+        A non-finite float is refused as well (v1.9 M1), even
+        though load() would clamp it: restore is strict where
+        load is lenient, so a backup carrying a value the app
+        calls unusable must never overwrite good data."""
         with open(backup_path, encoding="utf-8") as fh:
             raw = json.load(fh)
         validate_data_payload(raw)
         if isinstance(raw.get("settings"), dict):
+            # A non-finite float is "valid" to coerce_setting()
+            # -- it clamps to a range bound -- but a backup
+            # carrying one is refused anyway (v1.9 M1): the
+            # value is not usable as written, and restore must
+            # not overwrite good data with it. This mirrors the
+            # v1.8 M1 refusal for non-finite int settings, which
+            # coerce_setting() already reports invalid.
             invalid = [key for key, value in raw["settings"].items()
                        if key in DEFAULT_SETTINGS
-                       and not coerce_setting(key, value)[1]]
+                       and (not coerce_setting(key, value)[1]
+                            or (isinstance(value, float)
+                                and not math.isfinite(value)))]
             if invalid:
                 raise ValueError(
                     "backup has invalid settings: " + ", ".join(invalid))

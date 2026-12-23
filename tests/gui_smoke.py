@@ -532,3 +532,35 @@ finally:
         pass
 
 print("GUI smoke OK: bad-data startup opens with defaults + warning")
+
+# v1.9 M1 -- the same bad-data startup check for the one decimal
+# setting: the v1.8 L1 fix added an unguarded int(value) to the
+# load warning classification, so courtesy_delay Infinity crashed
+# load() with OverflowError before the window ever opened. It
+# must clamp to the top of its range with a named warning
+# instead, like coerce_setting() already reported it.
+with open(ev.DATA_FILE, "w", encoding="utf-8") as _fh:
+    _fh.write('{"schema_version": 1, '
+              '"settings": {"courtesy_delay": Infinity}, '
+              '"lists": [], "results": []}')
+_warnings = []
+_real_showwarning = ev.messagebox.showwarning
+ev.messagebox.showwarning = lambda title, msg: _warnings.append((title, msg))
+try:
+    app4 = ev.App()
+    app4.update_idletasks()
+    app4.update()
+    assert app4.settings["courtesy_delay"] == 60.0, \
+        "a non-finite courtesy_delay must clamp to the top of its range"
+    assert "courtesy_delay" in app4.store.load_warning, \
+        "the load warning must name the bad setting"
+    assert _warnings and "courtesy_delay" in _warnings[0][1], \
+        "the startup warning dialog must name the bad setting"
+finally:
+    ev.messagebox.showwarning = _real_showwarning
+    try:
+        app4.destroy()
+    except Exception:
+        pass
+
+print("GUI smoke OK: bad-data float startup clamps with a warning")

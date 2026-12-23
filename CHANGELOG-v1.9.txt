@@ -1,0 +1,140 @@
+EmailVerifier Pro v1.9.0 — 24 December 2026
+============================================
+
+A non-finite float must not crash the app, and the load
+warning must say clamp or truncate truthfully, by Tetra
+Technology. Single-file Python 3.9+ Tkinter desktop app,
+standard library only, companion to MailForge Pro. No email
+is ever sent. v1.8.0 data loads unchanged (schema v1).
+
+A — A non-finite float must not crash the app
+- A hand-edited data file carrying a non-finite number in
+  the one decimal setting (courtesy_delay Infinity, NaN, or
+  1e400, which parses to infinity -- all legal JSON) crashed
+  the app at startup: the v1.8 L1 fix added an unguarded
+  int(value) to Store.load()'s warning classification, and
+  int(float('inf')) raises OverflowError (int(float('nan'))
+  raises ValueError), uncaught anywhere on the load path,
+  so the window never opened. The classification now checks
+  finiteness first, through one helper (_setting_change_kind)
+  shared by the load warning, so a non-finite float takes
+  the clamp path coerce_setting() already reported honestly:
+  Infinity becomes 60.0, -Infinity becomes 0.0, each named
+  in the load warning, and the app still starts. The float
+  Infinity clamp itself is unchanged.
+- Restoring a backup with such a value was worse in the same
+  way: coerce_setting() accepts a non-finite float as a clamp
+  (valid), so validation passed, the good file was
+  overwritten, and load() then raised. A backup carrying a
+  non-finite number in any setting is now refused with an
+  error naming the keys, and the current data is left
+  untouched -- restore is strict where load is lenient, the
+  same pattern v1.8 set for non-finite int settings.
+- SETTINGS.txt now states the non-finite behaviour per
+  setting kind honestly (refused + reset to default for
+  whole-number settings, clamped to the nearest end of the
+  range for the courtesy delay), instead of one unqualified
+  claim that was false for the float setting; the restore
+  refusal clause is now true for every setting.
+- WINDOWS-ACCEPTANCE.md check 18 is extended to the float
+  setting (courtesy_delay Infinity must open the app at
+  60.0 with a named warning, and its restore must be
+  refused).
+
+B — Warning-label honesty + publish readiness
+- The load warning no longer calls a clamp a truncation.
+  Whenever a clamped value also had a fractional part it was
+  filed under "truncated to whole numbers": courtesy_delay
+  61.5 -> 60.0 and smtp_timeout 9999.5 -> 120 are both clamps
+  (a truncation would be 61.0 and 9999), but the warning
+  said truncated. The warning now classifies by what
+  actually happened -- "truncated" only when the int
+  conversion changed the value and no range clamp applied,
+  "clamped" when the stored value is the range bound -- so
+  the load warning and the GUI save dialog ("Clamped to
+  range") agree about the same change. A pure truncation
+  still says truncated (smtp_timeout 10.9 -> 10, dns_port
+  53.5 -> 53), and 10.0 stays unreported.
+- SETTINGS.txt documents the clamp/truncation distinction;
+  CHANGELOG-v1.9.txt added; APP_VERSION is 1.9.0.
+
+Tests and packaging
+- 247 unit tests (stdlib unittest, no network, DNS/SMTP fakes),
+  up from 234 -- both findings in the v1.9 audit have
+  regression tests, including Infinity / NaN / 1e400 in
+  courtesy_delay, the restore refusal leaving the good file
+  intact, and the warning label in both orders (61.5 and
+  9999.5 say clamped, 10.9 and 53.5 still say truncated).
+  GUI smoke test gains a bad-data float startup check: the
+  app opens at courtesy_delay 60.0 with a warning naming
+  the setting instead of exiting. Ruff bug-catching
+  subsets, CI on 9 legs (Ubuntu 3.9/3.12/3.13/3.14,
+  Windows 3.9/3.12/3.13/3.14, macOS 3.12), draft release on
+  tag push via one deterministic packaging script.
+
+Reproduction notes (audit findings, checked one by one)
+- Reproduced and fixed: M1 (non-finite number in the float
+  setting crashes the app at startup, and restore destroys
+  the good file first), L1 (load warning calls a clamp a
+  truncation).
+- Dropped: none. Every finding in the audit reproduced.
+- Left unverified, not fixed: L9 (csv_safe() formula trigger
+  after a non-breaking space) -- whether Excel treats NBSP as
+  a formula trigger could not be verified without Excel, so
+  the csv_safe() set was left alone rather than widened
+  speculatively. L13 (full results-table rebuild on refresh)
+  is a perf-only note for lists far larger than this app is
+  built for; not changed. v1.4 I1 (nonstandard BADVERS
+  encoding) and I2 (close budget bound) were recorded in the
+  audit as info only, not built. v1.5 I1 (update()-driven GUI
+  probes cannot test worker-to-GUI after() marshalling -- a
+  harness limitation, not an app defect) and I2 (Results table
+  wider than the minimum 860x540 window -- cosmetic, horizontal
+  scrollbar present) were recorded in the audit as info only,
+  not built. v1.6 I1 (Verifier._int_setting() does not clamp,
+  but no user path can reach it with an out-of-range value),
+  I2 (no rename-list feature exists) and I3 (window geometry
+  is not persisted) were recorded in the audit as info only,
+  not built. v1.7 I1 (one-dot strip turns double-dot into
+  single-dot form, still distinct/invalid everywhere that
+  matters), I2 (no per-row result delete, only Clear results),
+  I3 (trailing-dot DNS hostname refused with a clear error),
+  I4 (two lists may share a name -- ids differ, name is
+  display-only), I5 (unknown settings key dropped silently)
+  and I6 (same-domain bulk serialisation is the M7 design)
+  were recorded in the audit as info only, not built. v1.8
+  I1 (parse_import_detailed() does not strip a BOM itself,
+  but its only caller reads files with utf-8-sig), I2
+  (Verifier._int_setting() OverflowError -- hardened in v1.8
+  as a belt-and-braces fix, though no user path can reach it
+  with an uncoerced value), I3 (NaN in settings is handled
+  honestly, if oddly worded -- the wording is corrected in
+  this release), I4 (BOM-prefixed header not recognised by
+  name, though the fallback still skips it), I5 (L9/L13 and
+  v1.4-v1.7 info items carried over) and I6 (live SMTP /
+  live Windows remain aan-only unlocks) were recorded in the
+  audit as info only, not built except I2. v1.9 I1
+  (_save_settings() and load() disagree about the same
+  change -- the GUI can only produce pure clamps from typed
+  input, so fixing the load classification aligns the two
+  with no GUI change needed), I2 (restore()'s settings
+  validation checks validity, not survivability -- this
+  release makes it refuse the one class load() could not
+  survive, the non-finite float), I3 (a non-finite number
+  in a stored result's duration_ms round-trips and exports
+  fine), I4 (two lists may share a name in different case),
+  I5 (L9/L13 and v1.4-v1.8 info items carried over) and I6
+  (live SMTP / live Windows remain aan-only unlocks) were
+  recorded in the audit as info only, not built except I2.
+- Carried forward, not fixed: live SMTP verification against
+  a real MX (including EDNS0 and STARTTLS in the wild), live
+  Windows GUI/RUN.bat, real README screenshot.
+
+Honest limits
+- SMTP probes are blocked by many providers, so Unknown is
+  common and normal. A Valid result is acceptance at probe time,
+  not a delivery guarantee.
+- Not yet verified on a real Windows PC: live SMTP verification
+  against a real MX (including STARTTLS in the wild and port
+  587 behaviour), or the GUI on Windows. See
+  WINDOWS-ACCEPTANCE.md. No screenshot is shipped yet.

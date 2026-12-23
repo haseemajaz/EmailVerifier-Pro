@@ -73,16 +73,28 @@ with an error instead. Ranges: smtp_timeout / dns_timeout
 1-365.
 
 A whole-number setting given as a fraction is truncated to
-the whole number and reported the same way -- smtp_timeout
+the whole number and reported as truncated -- smtp_timeout
 10.9 becomes 10, and the load warning says it was truncated
 (10.9 -> 10). A value of 10.0 is already 10, so it is not
-reported. A non-finite number (Infinity, -Infinity, or a
-value so large it parses to infinity, such as 1e400) is not
-a usable setting at all: on load it is refused, reset to
-the default, and named in the load warning, and the app
-still starts. Restoring a backup that carries such a value
-is refused with an error, and your current data is left
-untouched.
+reported. When the fraction also lies outside the range, the
+stored value is the range bound and the warning says it was
+clamped instead, never truncated -- smtp_timeout 9999.5
+becomes 120, and the load warning says it was clamped
+(9999.5 -> 120). The same distinction applies to the courtesy
+delay, the one decimal setting: 61.5 becomes 60.0 and is
+reported as clamped, and -1.5 becomes 0.0 and is reported as
+clamped; neither is ever called a truncation.
+
+A non-finite number (Infinity, -Infinity, or a value so large
+it parses to infinity, such as 1e400) is not a usable setting
+at all. For a whole-number setting it is refused on load,
+reset to the default, and named in the load warning, and the
+app still starts. For the courtesy delay it is clamped to
+the nearest end of its range (Infinity becomes 60.0,
+-Infinity becomes 0.0), named in the load warning, and the
+app still starts. Restoring a backup that carries such a
+value in any setting is refused with an error, and your
+current data is left untouched.
 
 BACKUP / RESTORE
 ----------------
