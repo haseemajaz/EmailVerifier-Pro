@@ -1,0 +1,136 @@
+EmailVerifier Pro v2.0.0 — 26 December 2026
+============================================
+
+A rejected SMTP greeting must say what the server said, by
+Tetra Technology. Single-file Python 3.9+ Tkinter desktop
+app, standard library only, companion to MailForge Pro. No
+email is ever sent. v1.9.0 data loads unchanged (schema v1).
+
+A — A rejected greeting must say what the server said
+- SmtpProbe.probe() parsed the greeting code and threw it
+  away: any code >= 400 returned error="bad_banner", and
+  verify() finished Unknown / smtp_error with the reason
+  "SMTP probe to mx.example.com failed (bad_banner) --
+  inconclusive." A 421 "Service not available" greeting
+  (transient -- retry later) and a 554 "No SMTP service
+  here" greeting (permanent) produced the byte-identical
+  result, and the banner text was never stored in the
+  result -- not in the detail dialog, not in the CSV
+  export -- so the user could not tell whether to re-check
+  the address later or give up on that MX. The probe now
+  carries the greeting code: a numeric 4xx/5xx greeting
+  returns error="smtp_greeting_<code>" with smtp_code set
+  to the code, and verify() gives distinct honest reasons
+  -- smtp_greeting_421, "temporarily refused the
+  connection at the greeting ... it is temporarily
+  unavailable, re-check the address later", versus
+  smtp_greeting_554, "refused the connection at the
+  greeting ... no SMTP service at this host" -- and keeps
+  the banner text in the stored result, so the single-verify
+  detail and the results-table detail both show a
+  "Greeting:" line and the CSV export carries it in a new
+  banner column. A greeting with no numeric code at all is
+  still "bad_banner" at the probe and still reports Unknown
+  without crashing, but the bare token no longer reaches
+  the reason: the reason says the server gave an unusable
+  greeting, with the banner text when there is one.
+- classify_smtp_code() for MAIL FROM / RCPT TO replies is
+  untouched, and a 421 at RCPT TO already maps honestly
+  through smtp_4xx; the change is the greeting path only.
+  ehlo_failed keeps its existing shape (audit I1, recorded
+  as info, not built).
+- README and SETTINGS.txt gain a refused-greeting line
+  (421 means re-check later, 554 means no SMTP service at
+  this host, banner text in the result, detail dialog and
+  CSV); WINDOWS-ACCEPTANCE.md gains check 19 (421 vs 554
+  greeting); CHANGELOG-v2.0.txt added; APP_VERSION is
+  2.0.0.
+
+Tests and packaging
+- 255 unit tests (stdlib unittest, no network, DNS/SMTP fakes),
+  up from 247 -- the finding in the v2.0 audit has
+  regression tests, including fake-socket 421 and 554
+  greetings asserting different reason codes and reasons at
+  both the probe and verify() levels, the banner text in the
+  stored result and in the CSV export, and the malformed
+  (non-numeric) greeting still reporting Unknown without
+  crashing. Ruff bug-catching subsets, CI on 9 legs (Ubuntu
+  3.9/3.12/3.13/3.14, Windows 3.9/3.12/3.13/3.14, macOS
+  3.12), draft release on tag push via one deterministic
+  packaging script.
+
+Reproduction notes (audit findings, checked one by one)
+- Reproduced and fixed: L1 (a rejected SMTP greeting is
+  reported as the opaque token bad_banner, and a transient
+  421 is indistinguishable from a permanent 554).
+- Dropped: none. The one finding in the audit reproduced.
+- Left unverified, not fixed: L9 (csv_safe() formula trigger
+  after a non-breaking space) -- whether Excel treats NBSP as
+  a formula trigger could not be verified without Excel, so
+  the csv_safe() set was left alone rather than widened
+  speculatively. L13 (full results-table rebuild on refresh)
+  is a perf-only note for lists far larger than this app is
+  built for; not changed. v1.4 I1 (nonstandard BADVERS
+  encoding) and I2 (close budget bound) were recorded in the
+  audit as info only, not built. v1.5 I1 (update()-driven GUI
+  probes cannot test worker-to-GUI after() marshalling -- a
+  harness limitation, not an app defect) and I2 (Results table
+  wider than the minimum 860x540 window -- cosmetic, horizontal
+  scrollbar present) were recorded in the audit as info only,
+  not built. v1.6 I1 (Verifier._int_setting() does not clamp,
+  but no user path can reach it with an out-of-range value),
+  I2 (no rename-list feature exists) and I3 (window geometry
+  is not persisted) were recorded in the audit as info only,
+  not built. v1.7 I1 (one-dot strip turns double-dot into
+  single-dot form, still distinct/invalid everywhere that
+  matters), I2 (no per-row result delete, only Clear results),
+  I3 (trailing-dot DNS hostname refused with a clear error),
+  I4 (two lists may share a name -- ids differ, name is
+  display-only), I5 (unknown settings key dropped silently)
+  and I6 (same-domain bulk serialisation is the M7 design)
+  were recorded in the audit as info only, not built. v1.8
+  I1 (parse_import_detailed() does not strip a BOM itself,
+  but its only caller reads files with utf-8-sig), I2
+  (Verifier._int_setting() OverflowError -- hardened in v1.8
+  as a belt-and-braces fix, though no user path can reach it
+  with an uncoerced value), I3 (NaN in settings is handled
+  honestly, if oddly worded -- the wording is corrected in
+  v1.9), I4 (BOM-prefixed header not recognised by name,
+  though the fallback still skips it), I5 (L9/L13 and
+  v1.4-v1.7 info items carried over) and I6 (live SMTP /
+  live Windows remain aan-only unlocks) were recorded in the
+  audit as info only, not built except I2. v1.9 I1
+  (_save_settings() and load() disagree about the same
+  change -- the GUI can only produce pure clamps from typed
+  input, so fixing the load classification aligns the two
+  with no GUI change needed), I2 (restore()'s settings
+  validation checks validity, not survivability -- v1.9
+  makes it refuse the one class load() could not survive,
+  the non-finite float), I3 (a non-finite number in a stored
+  result's duration_ms round-trips and exports fine), I4
+  (two lists may share a name in different case), I5
+  (L9/L13 and v1.4-v1.8 info items carried over) and I6
+  (live SMTP / live Windows remain aan-only unlocks) were
+  recorded in the audit as info only, not built except I2.
+  v2.0 I1 (ehlo_failed shares L1's shape -- the same
+  opaque-token pattern on the EHLO-failure path, not
+  separately ranked and not changed by this release), I2 (a
+  ragged row under a recognised header is reported as a
+  short row by design), I3 (the catch-all cache is per
+  Verifier instance, by design), I4 (no export path emits a
+  list name, so the list-name-in-export angle is N/A), I5
+  (L9/L13 and v1.4-v1.9 info items carried over) and I6
+  (live SMTP / live Windows remain aan-only unlocks) were
+  recorded in the audit as info only, not built.
+- Carried forward, not fixed: live SMTP verification against
+  a real MX (including EDNS0 and STARTTLS in the wild), live
+  Windows GUI/RUN.bat, real README screenshot.
+
+Honest limits
+- SMTP probes are blocked by many providers, so Unknown is
+  common and normal. A Valid result is acceptance at probe time,
+  not a delivery guarantee.
+- Not yet verified on a real Windows PC: live SMTP verification
+  against a real MX (including STARTTLS in the wild and port
+  587 behaviour), or the GUI on Windows. See
+  WINDOWS-ACCEPTANCE.md. No screenshot is shipped yet.

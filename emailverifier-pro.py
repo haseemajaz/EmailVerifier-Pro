@@ -106,7 +106,7 @@ APP_NAME = "EmailVerifier Pro"
 APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
                  "the Apache License, Version 2.0.")
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.9.0"
+APP_VERSION = "2.0.0"
 SCHEMA_VERSION = 1
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "emailverifier_data.json")
@@ -1324,7 +1324,16 @@ class SmtpProbe:
             result["banner"] = banner
             result["transcript"].append("S: " + banner)
             if code is None or code >= 400:
-                result["error"] = "bad_banner"
+                if code is not None:
+                    # v2.0 L1: carry the greeting code, don't throw
+                    # it away -- a 421 (transient, retry later) and
+                    # a 554 (permanent, no SMTP service) must not
+                    # read alike. Only a greeting with no numeric
+                    # code at all stays the bare "bad_banner".
+                    result["error"] = f"smtp_greeting_{code}"
+                    result["smtp_code"] = code
+                else:
+                    result["error"] = "bad_banner"
                 return result
             host_label = socket.getfqdn() if hasattr(socket, "getfqdn") else "localhost"
             self._send(sock, "EHLO " + host_label)
@@ -1630,6 +1639,40 @@ class Verifier:
                               f"with {smtp_code} -- the probe cannot test the "
                               "recipient. Use a probe sender on a domain you own."
                               + _flag_note(base["checks"]))
+            if err == "bad_banner":
+                # v2.0 L1: a greeting with no numeric code at all --
+                # the token stays out of the reason; the banner
+                # text (if any) is kept in the stored result.
+                banner = outcome.get("banner", "")
+                detail = f" ({banner})" if banner else ""
+                return finish("Unknown", "smtp_error",
+                              f"The mail server at {mx_host} gave an unusable "
+                              f"greeting{detail} -- inconclusive."
+                              + _flag_note(base["checks"]),
+                              banner=banner)
+            if err.startswith("smtp_greeting_"):
+                # v2.0 L1: a refused greeting says what the server
+                # said -- a 4xx greeting is transient (re-check
+                # later), a 5xx greeting is permanent (no SMTP
+                # service at this host). The banner text is kept
+                # in the stored result, so the detail dialog and
+                # the CSV export show it.
+                banner = outcome.get("banner", "")
+                detail = f" ({banner})" if banner else f" ({smtp_code})"
+                if smtp_code is not None and 400 <= smtp_code < 500:
+                    return finish("Unknown", f"smtp_greeting_{smtp_code}",
+                                  f"The mail server at {mx_host} temporarily "
+                                  f"refused the connection at the greeting"
+                                  f"{detail} -- it is temporarily unavailable, "
+                                  "re-check the address later."
+                                  + _flag_note(base["checks"]),
+                                  banner=banner)
+                return finish("Unknown", f"smtp_greeting_{smtp_code}",
+                              f"The mail server at {mx_host} refused the "
+                              f"connection at the greeting{detail} -- no SMTP "
+                              "service at this host."
+                              + _flag_note(base["checks"]),
+                              banner=banner)
             return finish("Unknown", "smtp_error",
                           f"SMTP probe to {mx_host} failed ({err}) -- inconclusive."
                           + _flag_note(base["checks"]))
@@ -1716,7 +1759,7 @@ def verdict_counts(results):
 def results_to_csv_rows(results):
     """Return (header, rows) for formula-safe CSV export."""
     header = ["email", "verdict", "reason_code", "reason", "smtp_code",
-              "tls", "mx_host", "duration_ms", "checked_at"]
+              "tls", "mx_host", "duration_ms", "checked_at", "banner"]
     rows = []
     for item in results:
         rows.append([csv_safe(item.get("email", "")),
@@ -1727,7 +1770,11 @@ def results_to_csv_rows(results):
                      csv_safe("yes" if item.get("tls") else "no"),
                      csv_safe(item.get("mx_host", "")),
                      csv_safe(item.get("duration_ms", "")),
-                     csv_safe(item.get("checked_at", ""))])
+                     csv_safe(item.get("checked_at", "")),
+                     # v2.0 L1: the greeting banner, when the probe
+                     # stored one (a refused greeting) -- blank for
+                     # every other result, so old rows stay readable.
+                     csv_safe(item.get("banner", ""))])
     return header, rows
 
 
@@ -2811,6 +2858,10 @@ if tk is not None:
                 "Reason: {}".format(result["reason"]),
                 "Reason code: {}".format(result["reason_code"]),
                 "SMTP code: %s" % (result["smtp_code"] if result["smtp_code"] is not None else "-"),
+                # v2.0 L1: show the greeting banner when the probe
+                # stored one (a refused greeting).
+                *(["Greeting: {}".format(result["banner"])]
+                  if result.get("banner") else []),
                 "TLS: {}".format("yes (STARTTLS negotiated)" if result.get("tls") else "no"),
                 "MX host: %s" % (result["mx_host"] or "-"),
                 "Duration: {} ms".format(result["duration_ms"]),
@@ -3159,6 +3210,10 @@ if tk is not None:
                 "Reason code: {}".format(item.get("reason_code", "")),
                 "SMTP code: %s" % (item.get("smtp_code")
                                    if item.get("smtp_code") is not None else "-"),
+                # v2.0 L1: show the greeting banner when the stored
+                # result carries one (a refused greeting).
+                *(["Greeting: {}".format(item["banner"])]
+                  if item.get("banner") else []),
                 "TLS: {}".format("yes (STARTTLS negotiated)" if item.get("tls") else "no"),
                 "MX host: %s" % (item.get("mx_host") or "-"),
                 "Duration: {} ms".format(item.get("duration_ms", "")),

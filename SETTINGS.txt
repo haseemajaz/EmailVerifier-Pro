@@ -102,6 +102,17 @@ Dashboard or Settings > Backup data: saves a timestamped copy.
 Restore data: loads a backup after confirmation, and keeps a
 safety copy of your current data first.
 
+A REFUSED GREETING
+------------------
+If a mail server refuses the connection at the greeting, the
+result is Unknown -- never guessed -- with a reason code
+naming the greeting code: smtp_greeting_421 means the server
+is temporarily unavailable, so re-check the address later;
+smtp_greeting_554 means there is no SMTP service at that
+host. The server's greeting text is kept in the stored
+result, shown in the detail dialog, and exported in the CSV
+(banner column).
+
 RESET / START FRESH
 -------------------
 Close the app, delete emailverifier_data.json (and .bak), run the app again.

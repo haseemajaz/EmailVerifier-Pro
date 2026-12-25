@@ -1,7 +1,7 @@
-# Windows Acceptance Checklist — EmailVerifier Pro v1.9.0
+# Windows Acceptance Checklist — EmailVerifier Pro v2.0.0
 
 Run this once on a real Windows PC before trusting bulk results.
-It is not yet run for v1.9.0 — that is stated in the README.
+It is not yet run for v2.0.0 — that is stated in the README.
 
 ## Setup
 
@@ -74,6 +74,18 @@ It is not yet run for v1.9.0 — that is stated in the README.
     Restoring a backup with such a value in either setting
     must be refused with an error, and your current data
     must be untouched.
+19. **Refused SMTP greeting.** Verify an address at a domain
+    whose mail server refuses the connection at the greeting
+    (or, if none is at hand, note the check as unrun rather
+    than faking it). A 421 greeting must read Unknown with
+    reason code `smtp_greeting_421` and a reason saying the
+    server is temporarily unavailable and the address should
+    be re-checked later; a 554 greeting must read Unknown
+    with reason code `smtp_greeting_554` and a reason saying
+    there is no SMTP service at that host. The two reasons
+    must differ. The detail dialog must show the server's
+    greeting text, and the exported CSV must carry it in the
+    banner column.
 
 ## Sign-off
 

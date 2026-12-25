@@ -572,7 +572,10 @@ class TestSmtpParsing(unittest.TestCase):
         self.assertEqual(result["smtp_code"], 250)
 
     def test_probe_bad_banner(self):
-        script = ["554 no service"]
+        # v2.0 L1: only a greeting with no numeric code at all is
+        # still "bad_banner" -- a numeric 4xx/5xx greeting now
+        # carries its own code (see tests/test_v20.py).
+        script = ["Hello there, no code at all"]
         probe = ev.SmtpProbe("mx.example.com",
                              socket_factory=lambda: FakeSmtpSocket(script))
         result = probe.probe("sara@example.com", "verify@example.com")
@@ -886,7 +889,7 @@ class TestThemes(unittest.TestCase):
             self.assertIn(verdict, ev.VERDICT_COLOURS)
 
     def test_version_and_schema(self):
-        self.assertEqual(ev.APP_VERSION, "1.9.0")
+        self.assertEqual(ev.APP_VERSION, "2.0.0")
         self.assertEqual(ev.SCHEMA_VERSION, 1)
         self.assertEqual(ev.APP_OWNER, "Tetra Technology")
 
